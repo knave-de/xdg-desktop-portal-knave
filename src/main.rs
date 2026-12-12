@@ -2,12 +2,15 @@
 //!
 //! Standalone D-Bus service that connects to the compositor as a Wayland client.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 use xdg_desktop_portal_knave::{
-    PortalBackend,
+    PortalBackend, PortalService,
     pipewire::PipeWireManager,
     services::{
         capture::{CapturePreference, create_capture_backend},
@@ -32,22 +35,64 @@ async fn main() -> Result<()> {
         anyhow::bail!("Knave portal backend is disabled for this session");
     }
 
-    // Connect to compositor as a Wayland client
-    let mut wayland = WaylandConnection::connect()?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let service = PortalService::start().await?;
+    let shutdown = async {
+        tokio::select! {
+            () = service.connection().closed() => {},
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    };
+    {
+        tokio::pin!(shutdown);
+        let mut delay = Duration::from_millis(250);
+        loop {
+            let started = Instant::now();
+            match capture_attempt(&service, shutdown.as_mut()).await {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "Capture unavailable; desktop services remain active");
+                }
+            }
+            if started.elapsed() >= Duration::from_secs(30) {
+                delay = Duration::from_millis(250);
+            }
+            tokio::select! {
+                () = &mut shutdown => break,
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(8));
+        }
+    }
+    service.shutdown().await;
+    Ok(())
+}
+
+async fn capture_attempt(
+    service: &PortalService,
+    mut shutdown: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> Result<()> {
+    let mut wayland = tokio::select! {
+        () = &mut shutdown => return Ok(()),
+        result = tokio::task::spawn_blocking(WaylandConnection::connect) => result??,
+    };
     let disconnected = wayland.disconnected();
     let protocols = wayland.available_protocols().clone();
     let sources = wayland.state().get_sources();
     tracing::info!("Discovered {} output sources", sources.len());
 
     if !protocols.ext_image_copy_capture && !protocols.wlr_screencopy {
-        tracing::info!("Capture unavailable; serving Settings independently");
-        return xdg_desktop_portal_knave::run_settings_service().await;
+        anyhow::bail!("compositor offers no supported capture protocol");
     }
 
     // Start PipeWire manager on a dedicated thread.
     // PipeWire starts BEFORE the Wayland event loop because the event loop
     // needs a PipeWire reference to deliver captured frames directly.
-    let pipewire_manager = Arc::new(PipeWireManager::start()?);
+    let pipewire_manager = tokio::select! {
+        () = &mut shutdown => return Ok(()),
+        manager = PipeWireManager::start_connected() => Arc::new(manager?),
+    };
 
     // Standalone mode: use env-based preferences (no server to pass hints)
     let capture_prefs = CapturePreference::from_env();
@@ -91,13 +136,21 @@ async fn main() -> Result<()> {
     // Clone capture_tx before passing to backend — Screenshot needs its own sender
     let screenshot_capture_tx = capture_tx.clone();
 
-    let capture_backend = create_capture_backend(
+    let capture_backend = match create_capture_backend(
         &protocols,
         &capture_prefs,
         sources,
         Arc::clone(&pipewire_manager),
         capture_tx,
-    )?;
+    ) {
+        Ok(backend) => backend,
+        Err(error) => {
+            wayland_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            pipewire_manager.shutdown();
+            let _ = wayland_thread.join();
+            return Err(error.into());
+        }
+    };
 
     let clipboard_prefs = ClipboardPreference::from_env();
     let clipboard_backend = create_clipboard_backend(&protocols, &clipboard_prefs);
@@ -118,24 +171,12 @@ async fn main() -> Result<()> {
     tracing::info!("Registering D-Bus interfaces...");
     let pipewire_stopped = pipewire_manager.stopped();
     let result = tokio::select! {
-        result = backend.run() => result,
-        () = disconnected.notified() => { tracing::info!("compositor disconnected; stopping portal"); Ok(()) },
+        result = backend.run_on(service.connection()) => result,
+        () = disconnected.notified() => Err(anyhow::anyhow!("compositor disconnected")),
         () = pipewire_stopped.notified() => Err(anyhow::anyhow!("PipeWire worker stopped")),
-        _ = tokio::signal::ctrl_c() => Ok(()),
-        () = async {
-            if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                signal.recv().await;
-            } else { std::future::pending::<()>().await; }
-        } => Ok(()),
+        () = &mut shutdown => Ok(()),
     };
-
-    let manager = backend.session_manager();
-    let mut manager = manager.lock().await;
-    let handles: Vec<_> = manager.sessions().map(|s| s.id.clone()).collect();
-    for handle in handles {
-        manager.close_session(&handle);
-    }
-    drop(manager);
+    service.detach(&backend).await;
     // Clean shutdown
     wayland_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     pipewire_manager.shutdown();

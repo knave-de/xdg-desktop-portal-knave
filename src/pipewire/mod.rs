@@ -147,6 +147,20 @@ impl PipeWireManager {
     /// then enters the event loop. Commands are processed via a
     /// `pipewire::channel` receiver attached to the main loop.
     pub fn start() -> Result<Self, PortalError> {
+        Self::spawn(None)
+    }
+
+    /// Wait for the worker to connect before advertising capture on D-Bus.
+    pub async fn start_connected() -> Result<Self, PortalError> {
+        let (ready, connected) = tokio::sync::oneshot::channel();
+        let manager = Self::spawn(Some(ready))?;
+        connected
+            .await
+            .map_err(|_| PortalError::PipeWire("worker exited during startup".into()))?;
+        Ok(manager)
+    }
+
+    fn spawn(ready: Option<tokio::sync::oneshot::Sender<()>>) -> Result<Self, PortalError> {
         let (command_tx, command_rx) = mpsc::sync_channel::<PipeWireCommand>(4);
         let wake = Arc::new(
             nix::sys::eventfd::EventFd::from_flags(
@@ -164,7 +178,7 @@ impl PipeWireManager {
         let thread_handle = thread::Builder::new()
             .name("pipewire-main".to_string())
             .spawn(move || {
-                if let Err(e) = Self::run_thread(&command_rx, &running_clone, thread_wake) {
+                if let Err(e) = Self::run_thread(&command_rx, &running_clone, thread_wake, ready) {
                     tracing::error!("PipeWire thread exited with error: {}", e);
                 }
                 running_clone.store(false, Ordering::Relaxed);
@@ -196,6 +210,7 @@ impl PipeWireManager {
         command_rx: &mpsc::Receiver<PipeWireCommand>,
         running: &Arc<AtomicBool>,
         wake: Arc<nix::sys::eventfd::EventFd>,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), PortalError> {
         let mainloop = pipewire::main_loop::MainLoopBox::new(None)
             .map_err(|e| PortalError::PipeWire(format!("Failed to create main loop: {e}")))?;
@@ -208,6 +223,9 @@ impl PipeWireManager {
         })?;
 
         tracing::info!("Connected to PipeWire daemon");
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
 
         let worker_running = Arc::clone(running);
         let worker_wake = Arc::clone(&wake);

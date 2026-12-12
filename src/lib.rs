@@ -239,20 +239,25 @@ impl PortalBackend {
     ///
     /// Registers the portal interfaces, sets up client disconnect monitoring,
     /// clipboard signal bridging, and runs until the service is stopped.
+    pub async fn run(&mut self) -> anyhow::Result<()> {
+        let service = PortalService::start().await?;
+        let result = self.run_on(&service.connection).await;
+        service.shutdown().await;
+        result
+    }
+
+    /// Install capture interfaces for the lifetime of one compositor connection.
+    /// Dropping this future stops the associated monitor tasks.
     #[expect(
         clippy::too_many_lines,
-        reason = "linear interface-registration + task-spawning sequence; splitting it up would \
-                  scatter one coherent startup sequence across several arbitrarily-named helpers"
+        reason = "registration and scoped capture monitors"
     )]
-    pub async fn run(&mut self) -> anyhow::Result<()> {
-        env::warn_on_legacy_settings();
-
+    pub async fn run_on(&mut self, connection: &zbus::Connection) -> anyhow::Result<()> {
         use dbus::{
-            BackgroundInterface, ClipboardInterface, ClipboardSignal, EmailInterface,
-            GlobalShortcutsInterface, InputCaptureInterface, RemoteDesktopInterface,
-            ScreenCastInterface, ScreenshotInterface, SettingsInterface,
+            ClipboardInterface, ClipboardSignal, InputCaptureInterface, RemoteDesktopInterface,
+            ScreenCastInterface, ScreenshotInterface,
         };
-
+        let mut tasks = tokio::task::JoinSet::new();
         // Create clipboard interface with shared pending_writes
         let clipboard_iface = ClipboardInterface::new(
             Arc::clone(&self.session_manager),
@@ -260,22 +265,15 @@ impl PortalBackend {
         );
         let pending_writes = clipboard_iface.pending_writes();
 
-        let path = "/org/freedesktop/portal/desktop";
-        let background_iface = BackgroundInterface::new();
-        let global_shortcuts = GlobalShortcutsInterface::new();
-        let mut builder = zbus::connection::Builder::session()?
-            .name("org.freedesktop.impl.portal.desktop.knave")?
-            .serve_at(path, SettingsInterface::new())?
-            .serve_at(path, EmailInterface)?
-            .serve_at(path, background_iface.clone())?
-            .serve_at(path, global_shortcuts.clone())?;
+        let path = PORTAL_PATH;
+        let server = connection.object_server();
         let capture = self.available_protocols.ext_image_copy_capture
             || self.available_protocols.wlr_screencopy;
         let input = self.available_protocols.zwp_virtual_keyboard
             || self.available_protocols.wlr_virtual_pointer;
         if capture {
-            builder = builder
-                .serve_at(
+            server
+                .at(
                     path,
                     ScreenCastInterface::new(
                         Arc::clone(&self.session_manager),
@@ -284,59 +282,54 @@ impl PortalBackend {
                         Arc::clone(&self.input_backend),
                     )
                     .with_capture_sender(self.capture_tx.clone()),
-                )?
-                .serve_at(
+                )
+                .await?;
+            server
+                .at(
                     path,
                     ScreenshotInterface::new(
                         Arc::clone(&self.capture_backend),
                         self.capture_tx.clone(),
                     ),
-                )?;
+                )
+                .await?;
         }
         if input && capture {
-            builder = builder.serve_at(
-                path,
-                RemoteDesktopInterface::new(
-                    Arc::clone(&self.session_manager),
-                    Arc::clone(&self.input_backend),
-                    Arc::clone(&self.capture_backend),
-                    Arc::clone(&self.pipewire_manager),
-                    self.available_protocols.clone(),
-                ),
-            )?;
-            if self.clipboard_backend.is_some() {
-                builder = builder.serve_at(path, clipboard_iface)?;
-            }
-            if self.available_protocols.wp_pointer_constraints
-                && self.available_protocols.wp_relative_pointer
-            {
-                builder = builder.serve_at(
+            server
+                .at(
                     path,
-                    InputCaptureInterface::new(
+                    RemoteDesktopInterface::new(
                         Arc::clone(&self.session_manager),
                         Arc::clone(&self.input_backend),
                         Arc::clone(&self.capture_backend),
                         Arc::clone(&self.pipewire_manager),
                         self.available_protocols.clone(),
-                        self.shared_wayland_state.clone(),
-                        self.input_capture_tx.clone(),
                     ),
-                )?;
+                )
+                .await?;
+            if self.clipboard_backend.is_some() {
+                server.at(path, clipboard_iface).await?;
+            }
+            if self.available_protocols.wp_pointer_constraints
+                && self.available_protocols.wp_relative_pointer
+            {
+                server
+                    .at(
+                        path,
+                        InputCaptureInterface::new(
+                            Arc::clone(&self.session_manager),
+                            Arc::clone(&self.input_backend),
+                            Arc::clone(&self.capture_backend),
+                            Arc::clone(&self.pipewire_manager),
+                            self.available_protocols.clone(),
+                            self.shared_wayland_state.clone(),
+                            self.input_capture_tx.clone(),
+                        ),
+                    )
+                    .await?;
             }
         }
-        let connection = builder.build().await?;
-
-        let background_monitor = background_iface.clone();
-        let background_connection = connection.clone();
-        tokio::spawn(async move {
-            background_monitor.monitor(background_connection).await;
-        });
-        Self::monitor_global_shortcut_activations(connection.clone());
-
-        tracing::info!(
-            "Portal backend started on {}",
-            connection.unique_name().map_or("unknown", |n| n.as_str())
-        );
+        tracing::info!("Capture interfaces registered");
 
         // Set up clipboard signal bridge: Wayland on_selection_changed → D-Bus SelectionOwnerChanged
         if let Some(ref clipboard_backend) = self.clipboard_backend {
@@ -354,7 +347,7 @@ impl PortalBackend {
 
             // Spawn task to receive clipboard signals and emit D-Bus signals
             let pending_writes_clone = pending_writes;
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 Self::clipboard_signal_bridge(
                     dbus_conn,
                     session_manager,
@@ -372,7 +365,7 @@ impl PortalBackend {
         let pipewire_manager = Arc::clone(&self.pipewire_manager);
         let input_capture_tx = self.input_capture_tx.clone();
         let dbus_conn = connection.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             Self::monitor_client_disconnects(
                 dbus_conn,
                 session_manager,
@@ -390,7 +383,7 @@ impl PortalBackend {
             let session_manager = Arc::clone(&self.session_manager);
             let input_backend = Arc::clone(&self.input_backend);
             let dbus_conn = connection.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 Self::input_capture_activation_bridge(
                     dbus_conn,
                     session_manager,
@@ -403,14 +396,8 @@ impl PortalBackend {
 
         // Spawn periodic session cleanup task
         let session_manager = Arc::clone(&self.session_manager);
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             Self::periodic_session_cleanup(session_manager).await;
-        });
-
-        // Watch canonical appearance writes and emit SettingChanged.
-        let settings_conn = connection.clone();
-        tokio::spawn(async move {
-            Self::monitor_settings_changes(settings_conn).await;
         });
 
         // Spawn output hotplug monitor (propagates wl_output changes to capture
@@ -420,7 +407,7 @@ impl PortalBackend {
             let capture_backend = Arc::clone(&self.capture_backend);
             let session_manager = Arc::clone(&self.session_manager);
             let dbus_conn = connection.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 Self::monitor_output_changes(
                     shared_wayland,
                     capture_backend,
@@ -433,7 +420,6 @@ impl PortalBackend {
 
         // A lost bus ends this service and lets main release capture resources.
         connection.closed().await;
-        global_shortcuts.clear().await;
 
         Ok(())
     }
@@ -1123,56 +1109,148 @@ impl PortalBackend {
         }
     }
 
-    fn monitor_global_shortcut_activations(connection: zbus::Connection) {
+    async fn monitor_global_shortcut_activations(connection: zbus::Connection) {
         use knave_desktop_api::{DesktopEvent, DesktopSubscription};
         use std::time::Duration;
 
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
-        let _reader = tokio::task::spawn_blocking(move || {
-            loop {
-                match DesktopSubscription::connect() {
-                    Ok(mut subscription) => loop {
-                        match subscription.next_event() {
-                            Ok(event) => {
-                                if sender.blocking_send(event).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::debug!(%error, "desktop shortcut event stream ended");
-                                break;
-                            }
-                        }
-                    },
-                    Err(error) => {
-                        tracing::debug!(%error, "desktop shortcut event stream unavailable");
-                    }
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        });
-        let close_watch = connection.clone();
-        tokio::spawn(async move {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let attempt = tokio::task::spawn_blocking(|| {
+                let subscription = DesktopSubscription::connect()?;
+                let cancel = subscription.cancel_handle()?;
+                Ok::<_, knave_desktop_api::ClientError>((subscription, cancel))
+            });
             tokio::select! {
-                () = close_watch.closed() => {},
-                () = async move {
-                    while let Some(event) = receiver.recv().await {
+                () = connection.closed() => return,
+                result = attempt => if let Ok(Ok((mut subscription, cancel))) = result {
+                    let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+                    let reader = tokio::task::spawn_blocking(move || {
+                        while let Ok(event) = subscription.next_event() {
+                            if sender.blocking_send(event).is_err() { break; }
+                        }
+                    });
+                    loop {
+                        let event = tokio::select! {
+                            () = connection.closed() => break,
+                            event = receiver.recv() => event,
+                        };
+                        let Some(event) = event else { break };
+                        delay = Duration::from_secs(1);
                         let result = match event {
-                            DesktopEvent::GlobalShortcutActivated { session_handle, shortcut_id, .. } => {
-                                GlobalShortcutsInterface::emit_activated(&connection, &session_handle, &shortcut_id).await
-                            }
-                            DesktopEvent::GlobalShortcutDeactivated { session_handle, shortcut_id, .. } => {
-                                GlobalShortcutsInterface::emit_deactivated(&connection, &session_handle, &shortcut_id).await
-                            }
+                            DesktopEvent::GlobalShortcutActivated { session_handle, shortcut_id, .. } =>
+                                GlobalShortcutsInterface::emit_activated(&connection, &session_handle, &shortcut_id).await,
+                            DesktopEvent::GlobalShortcutDeactivated { session_handle, shortcut_id, .. } =>
+                                GlobalShortcutsInterface::emit_deactivated(&connection, &session_handle, &shortcut_id).await,
                             _ => continue,
                         };
                         if let Err(error) = result {
                             tracing::debug!(%error, "could not emit global shortcut state");
                         }
                     }
-                } => {},
+                    drop(receiver);
+                    let _ = cancel.cancel();
+                    let _ = reader.await;
+                },
             }
-        });
+            tokio::select! {
+                () = connection.closed() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(15));
+        }
+    }
+}
+
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+
+/// D-Bus interfaces that remain available between capture connections.
+pub struct PortalService {
+    connection: zbus::Connection,
+    shortcuts: GlobalShortcutsInterface,
+    background: tokio::task::JoinHandle<()>,
+    events: tokio::task::JoinHandle<()>,
+    settings: tokio::task::JoinHandle<()>,
+}
+
+impl PortalService {
+    /// Export the desktop services before probing Wayland or PipeWire.
+    pub async fn start() -> anyhow::Result<Self> {
+        env::warn_on_legacy_settings();
+        let background = dbus::BackgroundInterface::new();
+        let shortcuts = GlobalShortcutsInterface::new();
+        let connection = zbus::connection::Builder::session()?
+            .name("org.freedesktop.impl.portal.desktop.knave")?
+            .serve_at(PORTAL_PATH, dbus::SettingsInterface::new())?
+            .serve_at(PORTAL_PATH, dbus::EmailInterface)?
+            .serve_at(PORTAL_PATH, background.clone())?
+            .serve_at(PORTAL_PATH, shortcuts.clone())?
+            .build()
+            .await?;
+        let bus = connection.clone();
+        let background = tokio::spawn(async move { background.monitor(bus).await });
+        let events = tokio::spawn(PortalBackend::monitor_global_shortcut_activations(
+            connection.clone(),
+        ));
+        let settings = tokio::spawn(PortalBackend::monitor_settings_changes(connection.clone()));
+        Ok(Self {
+            connection,
+            shortcuts,
+            background,
+            events,
+            settings,
+        })
+    }
+
+    /// Shared bus for the current service owner.
+    pub fn connection(&self) -> &zbus::Connection {
+        &self.connection
+    }
+
+    /// Retire the previous capture generation before attaching new providers.
+    pub async fn detach(&self, backend: &PortalBackend) {
+        let server = self.connection.object_server();
+        let _ = server
+            .remove::<dbus::InputCaptureInterface, _>(PORTAL_PATH)
+            .await;
+        let _ = server
+            .remove::<dbus::ClipboardInterface, _>(PORTAL_PATH)
+            .await;
+        let _ = server
+            .remove::<dbus::RemoteDesktopInterface, _>(PORTAL_PATH)
+            .await;
+        let _ = server
+            .remove::<dbus::ScreenshotInterface, _>(PORTAL_PATH)
+            .await;
+        let _ = server
+            .remove::<dbus::ScreenCastInterface, _>(PORTAL_PATH)
+            .await;
+        let mut manager = backend.session_manager.lock().await;
+        let handles: Vec<_> = manager.sessions().map(|s| s.id.clone()).collect();
+        for handle in &handles {
+            manager.close_session(handle);
+        }
+        drop(manager);
+        for handle in handles {
+            let _ = self
+                .connection
+                .emit_signal(
+                    None::<&str>,
+                    &handle,
+                    "org.freedesktop.impl.portal.Session",
+                    "Closed",
+                    &(),
+                )
+                .await;
+            let _ = server.remove::<dbus::SessionInterface, _>(&handle).await;
+        }
+    }
+
+    /// Release registrations and interrupt idle desktop readers.
+    pub async fn shutdown(self) {
+        self.shortcuts.clear().await;
+        self.settings.abort();
+        let _ = self.connection.close().await;
+        let _ = tokio::join!(self.background, self.events, self.settings);
     }
 }
 

@@ -127,6 +127,9 @@ try:
         assert 'SettingChanged' in (runtime / 'settings-signals.log').read_text()
         print('settings: live updates, signals, invalid-edit retention passed', flush=True)
         (runtime / 'config/knave/config.toml').unlink()
+        # Active sharing requires the session tray. Never bypass its fail-closed behavior.
+        spawn([str(knave), '--internal', 'shell', 'bar'], 'bar')
+        run(['gdbus', 'wait', '--session', '--timeout', '10', 'org.kde.StatusNotifierWatcher'])
         # Policy-only profile does not open host audio, Bluetooth or camera devices.
         spawn(['wireplumber', '--profile=policy'], 'wireplumber')
         frontend = spawn(['/usr/lib/xdg-desktop-portal', '--verbose'], 'frontend')

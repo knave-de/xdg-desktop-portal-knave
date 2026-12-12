@@ -52,7 +52,12 @@ returns false.
 The shipped descriptor advertises these five interfaces. RemoteDesktop,
 InputCapture, Clipboard, cursor metadata and native color picking
 are not part of the supported Knave integration. PickColor returns NotSupported.
-Without capture protocols the backend serves Settings independently of PipeWire.
+The backend claims its D-Bus name and serves Settings, Email, Background and
+GlobalShortcuts before connecting to Wayland or PipeWire. Capture interfaces
+attach when both are ready. After a disconnect, capture sessions close and
+the backend retries with exponential backoff from 250 ms to 8 s. Existing
+shares must be started again. Changes to the activation environment (such as
+a new WAYLAND_DISPLAY name) still require restarting the backend.
 
 Protocols are auto-detected at startup. The best available protocol is selected
 automatically with ext- protocols preferred over wlr- equivalents.
@@ -401,3 +406,10 @@ workspace build rather than rewriting those dependencies for crates.io.
 For worktree sharing checks, `scripts/sharing-fixture.py --run RUN` selects the
 Knave executable from the harness manifest and the backend from this checkout.
 Use `--knave /absolute/path/to/knave` to select it explicitly.
+
+### Startup recovery check
+
+Run `python3 scripts/check-startup.py target/debug/xdg-desktop-portal-knave`
+after building. This uses a private session bus and runtime directory. Add
+`--wayland /absolute/path/to/test-socket` for an isolated test compositor to
+verify two PipeWire start/stop cycles without changing the D-Bus owner.
