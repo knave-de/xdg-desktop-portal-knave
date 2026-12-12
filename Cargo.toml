@@ -75,10 +75,10 @@ targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-knave-capture-protocol = { git = "https://github.com/knave-de/knave.git", rev = "dafd9bd4a86c85ec22e9b579f25f828f16d84c10", features = ["client"] }
-knave-config = { git = "https://github.com/knave-de/knave.git", rev = "dafd9bd4a86c85ec22e9b579f25f828f16d84c10" }
-knave-portal-api = { git = "https://github.com/knave-de/knave.git", rev = "dafd9bd4a86c85ec22e9b579f25f828f16d84c10" }
-knave-desktop-api = { git = "https://github.com/knave-de/knave.git", rev = "dafd9bd4a86c85ec22e9b579f25f828f16d84c10" }
+knave-capture-protocol = { git = "https://github.com/knave-de/knave.git", rev = "9437bf52ccfe88e2b7e0fd705e3cc94d56464820", features = ["client"] }
+knave-config = { git = "https://github.com/knave-de/knave.git", rev = "9437bf52ccfe88e2b7e0fd705e3cc94d56464820" }
+knave-portal-api = { git = "https://github.com/knave-de/knave.git", rev = "9437bf52ccfe88e2b7e0fd705e3cc94d56464820" }
+knave-desktop-api = { git = "https://github.com/knave-de/knave.git", rev = "9437bf52ccfe88e2b7e0fd705e3cc94d56464820" }
 serde_json = "1"
 tempfile = "3.8"
 base64 = "0.22"
