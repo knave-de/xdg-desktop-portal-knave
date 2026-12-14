@@ -9,7 +9,7 @@
 //! # Configuration
 //!
 //! Appearance comes from the canonical Knave configuration
-//! (`~/.config/knave/config.toml`). `[appearance.theme].mode` is the desktop
+//! (built-in, system, and user layers). `[appearance.theme].mode` is the desktop
 //! preference: `dark`/`light` force `color-scheme` 1/2, while `system` reports
 //! no preference and still honors `[portal] color_scheme`. The
 //! portal watches the file and re-publishes `SettingChanged` when it is saved.
@@ -58,7 +58,7 @@ impl SettingsInterface {
         let canonical = knave_config::ConfigDocument::at_default_path();
         let mut appearance = HashMap::new();
         if let Ok(document) = &canonical {
-            if document.path().exists() {
+            if document.path().exists() || !document.effective_source().trim().is_empty() {
                 let config = document.config();
                 let portal = &config.portal;
                 let scheme =
