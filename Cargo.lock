@@ -638,7 +638,7 @@ dependencies = [
 [[package]]
 name = "knave-capture-protocol"
 version = "0.1.0"
-source = "git+https://github.com/knave-de/knave.git?rev=36080523e9ae0031fc63c6ace25ac4e9112a6369#36080523e9ae0031fc63c6ace25ac4e9112a6369"
+source = "git+https://github.com/knave-de/knave.git?rev=42507cb726558ba53f15036d416af41a88d9624c#42507cb726558ba53f15036d416af41a88d9624c"
 dependencies = [
  "wayland-backend",
  "wayland-client",
@@ -649,7 +649,7 @@ dependencies = [
 [[package]]
 name = "knave-config"
 version = "0.1.0"
-source = "git+https://github.com/knave-de/knave.git?rev=36080523e9ae0031fc63c6ace25ac4e9112a6369#36080523e9ae0031fc63c6ace25ac4e9112a6369"
+source = "git+https://github.com/knave-de/knave.git?rev=42507cb726558ba53f15036d416af41a88d9624c#42507cb726558ba53f15036d416af41a88d9624c"
 dependencies = [
  "regex",
  "serde",
@@ -661,7 +661,7 @@ dependencies = [
 [[package]]
 name = "knave-desktop-api"
 version = "0.1.0"
-source = "git+https://github.com/knave-de/knave.git?rev=36080523e9ae0031fc63c6ace25ac4e9112a6369#36080523e9ae0031fc63c6ace25ac4e9112a6369"
+source = "git+https://github.com/knave-de/knave.git?rev=42507cb726558ba53f15036d416af41a88d9624c#42507cb726558ba53f15036d416af41a88d9624c"
 dependencies = [
  "base64",
  "serde",
@@ -672,7 +672,7 @@ dependencies = [
 [[package]]
 name = "knave-portal-api"
 version = "0.1.0"
-source = "git+https://github.com/knave-de/knave.git?rev=36080523e9ae0031fc63c6ace25ac4e9112a6369#36080523e9ae0031fc63c6ace25ac4e9112a6369"
+source = "git+https://github.com/knave-de/knave.git?rev=42507cb726558ba53f15036d416af41a88d9624c#42507cb726558ba53f15036d416af41a88d9624c"
 dependencies = [
  "serde",
  "serde_json",
