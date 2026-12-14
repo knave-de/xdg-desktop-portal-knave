@@ -11,8 +11,9 @@ other desktop applications in a Wayland session.
 
 Knave integrates monitor screenshots and screen, window and workspace sharing with Villain's standard
 `ext-image-copy-capture-v1` protocol and Knave Shell's own Rust/wgpu UI toolkit.
-The backend consumes Knave configuration from a local path and pins the private
-picker and capture contracts to immutable Git revisions. Install a matching Knave Shell binary for native consent. Consent starts with no selected source; previews,
+The Settings portal reads Knave’s built-in, system, and user configuration
+layers. The backend pins the private picker and capture contracts to immutable
+Git revisions. Install a matching Knave Shell binary for native consent. Consent starts with no selected source; previews,
 explicit confirmation, cancellation, and a Stop sharing control belong to Shell.
 
 The backend connects to the compositor as a standalone Wayland client and uses
@@ -66,7 +67,7 @@ automatically with ext- protocols preferred over wlr- equivalents.
 
 Build dependencies:
 
-- Rust >= 1.88
+- Rust >= 1.89
 - `libpipewire-0.3-dev`
 - `libspa-0.2-dev`
 - `libwayland-dev`

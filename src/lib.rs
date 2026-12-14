@@ -1028,6 +1028,18 @@ impl PortalBackend {
                     | AddWatchFlags::IN_MOVED_TO
                     | AddWatchFlags::IN_DELETE,
             )?;
+            for system_path in knave_config::ConfigDocument::system_paths() {
+                if let Some(parent) = system_path.parent().filter(|parent| parent.is_dir())
+                    && let Err(error) = notify.add_watch(
+                        parent,
+                        AddWatchFlags::IN_CLOSE_WRITE
+                            | AddWatchFlags::IN_MOVED_TO
+                            | AddWatchFlags::IN_DELETE,
+                    )
+                {
+                    tracing::warn!(%error, path = %system_path.display(), "system appearance watch unavailable");
+                }
+            }
             // SAFETY: Watch exclusively owns the inotify descriptor. It is never
             // closed or replaced before AsyncFd deregisters and drops its inner value.
             #[expect(
