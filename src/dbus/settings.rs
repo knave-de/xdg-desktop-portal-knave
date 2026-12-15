@@ -8,22 +8,35 @@
 //!
 //! # Configuration
 //!
-//! Appearance comes from the canonical Knave configuration
-//! (built-in, system, and user layers). `[appearance.theme].mode` is the desktop
-//! preference: `dark`/`light` force `color-scheme` 1/2, while `system` reports
-//! no preference and still honors `[portal] color_scheme`. The
-//! portal watches the file and re-publishes `SettingChanged` when it is saved.
+//! The portal mirrors Knave's effective appearance from the merged canonical
+//! configuration (built-in, system, and user layers) so applications never
+//! disagree with Knave surfaces:
 //!
-//! Environment variables override the configuration with sensible defaults:
+//! - `color-scheme` follows `[appearance.theme].mode`; `system` resolves to dark
+//!   like every Knave surface, so the value is 1 (dark) or 2 (light).
+//! - `contrast` follows `[appearance.theme].contrast`.
+//! - `accent-color` is the active theme's accent: `--accent` (or `--primary`)
+//!   from `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css` when present,
+//!   otherwise the bundled Knave accent for the effective mode.
+//! - `reduced-motion` follows `[portal] reduced_motion`.
 //!
-//! - `XDP_KNAVE_COLOR_SCHEME` — `0` (default), `1` (dark), `2` (light)
+//! The portal watches these files and re-publishes `SettingChanged` when they
+//! change. Environment variables override the configuration:
+//!
+//! - `XDP_KNAVE_COLOR_SCHEME` — `0` (no preference), `1` (dark), `2` (light)
 //! - `XDP_KNAVE_ACCENT_COLOR` — `r,g,b` as floats (e.g., `0.21,0.52,0.89`)
 //! - `XDP_KNAVE_CONTRAST` — `0` (default), `1` (high)
 //! - `XDP_KNAVE_REDUCED_MOTION` — `0` (normal), `1` (reduced)
-//! - Falls back to detecting dark mode from `GTK_THEME` (if it contains "dark")
+//!
+//! Only when the configuration cannot be read does the portal fall back to
+//! detecting dark mode from `GTK_THEME`.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
+use knave_config::{AppearanceConfig, Config, Theme};
 use zbus::{
     interface,
     object_server::SignalEmitter,
@@ -32,6 +45,262 @@ use zbus::{
 
 /// The freedesktop appearance namespace.
 const NS_APPEARANCE: &str = "org.freedesktop.appearance";
+
+/// Bundled Knave dark accent, `#60CBED`.
+const DARK_ACCENT: Rgb = (96.0 / 255.0, 203.0 / 255.0, 237.0 / 255.0);
+/// Bundled Knave light accent, `#007A9C`.
+const LIGHT_ACCENT: Rgb = (0.0, 122.0 / 255.0, 156.0 / 255.0);
+/// Matches the Knave UI theme loader limit.
+const MAX_THEME_CSS_BYTES: u64 = 64 * 1024;
+/// Neutral fallback used only when the Knave configuration cannot be read.
+const UNCONFIGURED_ACCENT: Rgb = (0.21, 0.52, 0.89);
+
+type Rgb = (f64, f64, f64);
+
+/// Explicit `XDP_KNAVE_*` appearance overrides, parsed once per refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Overrides {
+    color_scheme: Option<u32>,
+    accent: Option<Rgb>,
+    contrast: Option<u32>,
+    reduced_motion: Option<u32>,
+}
+
+impl Overrides {
+    fn from_env() -> Self {
+        Self {
+            color_scheme: bounded_env("COLOR_SCHEME", 2),
+            accent: crate::env::var("ACCENT_COLOR")
+                .ok()
+                .and_then(|value| parse_accent_triplet(&value)),
+            contrast: bounded_env("CONTRAST", 1),
+            reduced_motion: bounded_env("REDUCED_MOTION", 1),
+        }
+    }
+}
+
+fn bounded_env(suffix: &str, max: u32) -> Option<u32> {
+    crate::env::var(suffix)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value <= max)
+}
+
+fn parse_accent_triplet(value: &str) -> Option<Rgb> {
+    let parts: Vec<f64> = value
+        .split(',')
+        .map(|part| part.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match parts.as_slice() {
+        [r, g, b] if [r, g, b].iter().all(|n| n.is_finite()) => {
+            Some((r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)))
+        }
+        _ => None,
+    }
+}
+
+/// The XDG data home, resolved without mutating the process environment.
+fn data_home() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+}
+
+/// Theme CSS for a named theme and mode, matching the Knave UI layout.
+///
+/// Returns `None` for names that could escape the themes directory.
+fn theme_css_path(data_home: &Path, name: &str, theme: Theme) -> Option<PathBuf> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    let file = if theme.is_light() {
+        "light.css"
+    } else {
+        "dark.css"
+    };
+    Some(data_home.join("knave/themes").join(name).join(file))
+}
+
+/// Theme CSS files the portal should watch for the selected theme name.
+pub(crate) fn theme_watch_paths(appearance: &AppearanceConfig) -> Vec<PathBuf> {
+    let Some(data) = data_home() else {
+        return Vec::new();
+    };
+    [Theme::Dark, Theme::Light]
+        .into_iter()
+        .filter_map(|theme| theme_css_path(&data, &appearance.theme_name, theme))
+        .collect()
+}
+
+/// Read bounded UTF-8 theme CSS. A missing file means the theme has no override.
+fn load_theme_css(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_THEME_CSS_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_THEME_CSS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "theme CSS exceeds 64 KiB",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Accent of the active Knave theme for its effective mode.
+fn theme_accent(appearance: &AppearanceConfig, data_home: Option<&Path>) -> Rgb {
+    let theme = appearance.effective_theme();
+    let bundled = if theme.is_light() {
+        LIGHT_ACCENT
+    } else {
+        DARK_ACCENT
+    };
+    let Some(path) = data_home.and_then(|data| theme_css_path(data, &appearance.theme_name, theme))
+    else {
+        return bundled;
+    };
+    match load_theme_css(&path) {
+        Ok(Some(css)) => css_accent(&css).unwrap_or(bundled),
+        Ok(None) => bundled,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "using the bundled accent for unreadable theme CSS");
+            bundled
+        }
+    }
+}
+
+/// Resolve `--accent` (falling back to `--primary`) from theme CSS.
+///
+/// Later declarations win, matching the cascade for the `:root` variables
+/// Knave themes define. `var()` references resolve one level against these
+/// two variables.
+fn css_accent(css: &str) -> Option<Rgb> {
+    let mut accent = None;
+    let mut primary = None;
+    for declaration in strip_css_comments(css).split([';', '{', '}']) {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = value
+            .strip_suffix("!important")
+            .map_or(value, str::trim_end);
+        match name.trim() {
+            "--accent" => accent = Some(value.to_owned()),
+            "--primary" => primary = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    let resolve = |value: &str| -> Option<Rgb> {
+        let Some(inner) = value
+            .strip_prefix("var(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return parse_css_color(value);
+        };
+        let (name, fallback) = inner
+            .split_once(',')
+            .map_or((inner.trim(), None), |(name, fallback)| {
+                (name.trim(), Some(fallback.trim()))
+            });
+        let referenced = match name {
+            "--primary" => primary.as_deref(),
+            "--accent" => accent.as_deref(),
+            _ => None,
+        };
+        referenced
+            .and_then(parse_css_color)
+            .or_else(|| fallback.and_then(parse_css_color))
+    };
+    accent
+        .as_deref()
+        .and_then(resolve)
+        .or_else(|| primary.as_deref().and_then(resolve))
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut output = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        output.push_str(&rest[..start]);
+        match rest[start + 2..].find("*/") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            None => return output,
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Parse `#rgb[a]`, `#rrggbb[aa]`, and `rgb()`/`rgba()` colors, ignoring alpha.
+fn parse_css_color(value: &str) -> Option<Rgb> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |digits: &str| u8::from_str_radix(digits, 16).ok();
+        let (r, g, b) = match hex.len() {
+            3 | 4 => {
+                let expand = |index: usize| channel(&hex[index..=index]).map(|n| n * 17);
+                (expand(0)?, expand(1)?, expand(2)?)
+            }
+            6 | 8 => (
+                channel(&hex[0..2])?,
+                channel(&hex[2..4])?,
+                channel(&hex[4..6])?,
+            ),
+            _ => return None,
+        };
+        return Some((
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+        ));
+    }
+    let lower = value.to_ascii_lowercase();
+    let arguments = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))?
+        .strip_suffix(')')?;
+    let color = arguments.split('/').next()?;
+    let channels: Vec<&str> = if color.contains(',') {
+        color.split(',').map(str::trim).collect()
+    } else {
+        color.split_whitespace().collect()
+    };
+    let channels = match channels.as_slice() {
+        [r, g, b] | [r, g, b, _] => [*r, *g, *b],
+        _ => return None,
+    };
+    let mut rgb = [0.0; 3];
+    for (slot, channel) in rgb.iter_mut().zip(channels) {
+        let value = match channel.strip_suffix('%') {
+            Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+            None => channel.parse::<f64>().ok()? / 255.0,
+        };
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value.clamp(0.0, 1.0);
+    }
+    Some((rgb[0], rgb[1], rgb[2]))
+}
 
 /// Settings portal interface implementation.
 pub struct SettingsInterface {
@@ -46,178 +315,83 @@ impl Default for SettingsInterface {
 }
 
 impl SettingsInterface {
-    /// Create a new Settings interface with values read from the environment.
+    /// Create a new Settings interface from the effective Knave appearance.
     pub fn new() -> Self {
         let mut settings = HashMap::new();
         settings.insert(NS_APPEARANCE.to_string(), Self::read_appearance_settings());
         Self { settings }
     }
 
-    /// Read appearance settings from environment variables and defaults.
+    /// Read appearance from the effective configuration, or the environment
+    /// fallback when the configuration cannot be read.
     fn read_appearance_settings() -> HashMap<String, OwnedValue> {
-        let canonical = knave_config::ConfigDocument::at_default_path();
-        let mut appearance = HashMap::new();
-        if let Ok(document) = &canonical {
-            if document.path().exists() || !document.effective_source().trim().is_empty() {
-                let config = document.config();
-                let portal = &config.portal;
-                let scheme =
-                    Self::resolve_color_scheme(config.appearance.theme, portal.color_scheme);
-                appearance.insert("color-scheme".into(), OwnedValue::from(scheme));
-                let accent =
-                    crate::env::var("ACCENT_COLOR").unwrap_or_else(|_| portal.accent_color.clone());
-                let parts: Vec<f64> = accent
-                    .split(',')
-                    .filter_map(|s| s.trim().parse().ok())
-                    .collect();
-                if parts.len() == 3 {
-                    if let Ok(value) =
-                        OwnedValue::try_from(Value::from((parts[0], parts[1], parts[2])))
-                    {
-                        appearance.insert("accent-color".into(), value);
-                    }
-                }
-                appearance.insert(
-                    "contrast".into(),
-                    OwnedValue::from(if crate::env::var("CONTRAST").is_ok() {
-                        Self::detect_contrast()
-                    } else {
-                        u32::from(portal.high_contrast)
-                    }),
-                );
-                appearance.insert(
-                    "reduced-motion".into(),
-                    OwnedValue::from(if crate::env::var("REDUCED_MOTION").is_ok() {
-                        Self::detect_reduced_motion()
-                    } else {
-                        u32::from(portal.reduced_motion)
-                    }),
-                );
-                return appearance;
+        let overrides = Overrides::from_env();
+        match knave_config::ConfigDocument::at_default_path() {
+            Ok(document) => {
+                Self::appearance_from_config(document.config(), data_home().as_deref(), overrides)
             }
-        } else if let Err(error) = &canonical {
-            tracing::warn!(%error, "could not read canonical portal appearance");
+            Err(error) => {
+                tracing::warn!(%error, "could not read canonical portal appearance");
+                Self::unconfigured_appearance(overrides, std::env::var("GTK_THEME").ok())
+            }
         }
+    }
 
-        // color-scheme: 0=default, 1=dark, 2=light
-        let color_scheme = Self::detect_color_scheme();
+    /// Mirror Knave's effective appearance, applying explicit overrides.
+    fn appearance_from_config(
+        config: &Config,
+        data_home: Option<&Path>,
+        overrides: Overrides,
+    ) -> HashMap<String, OwnedValue> {
+        let appearance = &config.appearance;
+        let color_scheme = overrides
+            .color_scheme
+            .unwrap_or_else(|| u32::from(appearance.effective_theme().color_scheme()));
+        let accent = overrides
+            .accent
+            .unwrap_or_else(|| theme_accent(appearance, data_home));
+        let contrast = overrides
+            .contrast
+            .unwrap_or_else(|| u32::from(appearance.high_contrast()));
+        let reduced_motion = overrides
+            .reduced_motion
+            .unwrap_or_else(|| u32::from(config.portal.reduced_motion));
+        Self::appearance_map(color_scheme, accent, contrast, reduced_motion)
+    }
+
+    /// Fallback used only when the Knave configuration is unreadable.
+    fn unconfigured_appearance(
+        overrides: Overrides,
+        gtk_theme: Option<String>,
+    ) -> HashMap<String, OwnedValue> {
+        let color_scheme = overrides.color_scheme.unwrap_or_else(|| {
+            u32::from(gtk_theme.is_some_and(|theme| theme.to_lowercase().contains("dark")))
+        });
+        Self::appearance_map(
+            color_scheme,
+            overrides.accent.unwrap_or(UNCONFIGURED_ACCENT),
+            overrides.contrast.unwrap_or(0),
+            overrides.reduced_motion.unwrap_or(0),
+        )
+    }
+
+    fn appearance_map(
+        color_scheme: u32,
+        accent: Rgb,
+        contrast: u32,
+        reduced_motion: u32,
+    ) -> HashMap<String, OwnedValue> {
+        let mut appearance = HashMap::new();
         appearance.insert("color-scheme".to_string(), OwnedValue::from(color_scheme));
-
-        // accent-color: (r, g, b) as doubles
-        let (r, g, b) = Self::detect_accent_color();
-        if let Ok(val) = OwnedValue::try_from(Value::from((r, g, b))) {
-            appearance.insert("accent-color".to_string(), val);
+        if let Ok(value) = OwnedValue::try_from(Value::from(accent)) {
+            appearance.insert("accent-color".to_string(), value);
         }
-
-        // contrast: 0=default, 1=high
-        let contrast = Self::detect_contrast();
         appearance.insert("contrast".to_string(), OwnedValue::from(contrast));
-
-        // reduced-motion: 0=normal, 1=reduced
-        let reduced_motion = Self::detect_reduced_motion();
         appearance.insert(
             "reduced-motion".to_string(),
             OwnedValue::from(reduced_motion),
         );
-
         appearance
-    }
-
-    /// Resolve the `color-scheme` served to applications.
-    ///
-    /// Priority:
-    /// 1. `XDP_KNAVE_COLOR_SCHEME` environment override;
-    /// 2. the explicit `[appearance.theme].mode` (`dark`/`light`); and
-    /// 3. while the mode is `system`, the `[portal] color_scheme`
-    ///    value, falling back to `GTK_THEME` detection.
-    fn resolve_color_scheme(theme: knave_config::Theme, portal_color_scheme: u8) -> u32 {
-        if crate::env::var("COLOR_SCHEME").is_ok() {
-            return Self::detect_color_scheme();
-        }
-        match theme {
-            knave_config::Theme::System => {
-                if portal_color_scheme == 0 {
-                    Self::detect_color_scheme()
-                } else {
-                    u32::from(portal_color_scheme)
-                }
-            }
-            theme => u32::from(theme.color_scheme()),
-        }
-    }
-
-    /// Detect color scheme preference.
-    ///
-    /// Priority:
-    /// 1. `XDP_KNAVE_COLOR_SCHEME` environment variable
-    /// 2. `GTK_THEME` containing "dark" (case-insensitive)
-    /// 3. Default (0 = no preference)
-    fn detect_color_scheme() -> u32 {
-        // Explicit override
-        if let Ok(val) = crate::env::var("COLOR_SCHEME") {
-            if let Ok(n) = val.parse::<u32>() {
-                if n <= 2 {
-                    return n;
-                }
-            }
-        }
-
-        // Detect from GTK_THEME
-        if let Ok(theme) = std::env::var("GTK_THEME") {
-            if theme.to_lowercase().contains("dark") {
-                return 1; // prefer dark
-            }
-        }
-
-        0 // no preference
-    }
-
-    /// Detect accent color.
-    ///
-    /// Reads from `XDP_KNAVE_ACCENT_COLOR` as "r,g,b" floats, defaults
-    /// to a neutral blue (GNOME/COSMIC default).
-    fn detect_accent_color() -> (f64, f64, f64) {
-        if let Ok(val) = crate::env::var("ACCENT_COLOR") {
-            let parts: Vec<&str> = val.split(',').collect();
-            if parts.len() == 3 {
-                if let (Ok(r), Ok(g), Ok(b)) = (
-                    parts[0].trim().parse::<f64>(),
-                    parts[1].trim().parse::<f64>(),
-                    parts[2].trim().parse::<f64>(),
-                ) {
-                    return (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
-                }
-            }
-        }
-
-        // Default: GNOME blue accent
-        (0.21, 0.52, 0.89)
-    }
-
-    /// Detect contrast preference.
-    fn detect_contrast() -> u32 {
-        if let Ok(val) = crate::env::var("CONTRAST") {
-            if let Ok(n) = val.parse::<u32>() {
-                if n <= 1 {
-                    return n;
-                }
-            }
-        }
-        0 // default contrast
-    }
-
-    /// Detect reduced-motion preference.
-    ///
-    /// Returns 0 (normal animations) or 1 (prefer reduced motion).
-    fn detect_reduced_motion() -> u32 {
-        if let Ok(val) = crate::env::var("REDUCED_MOTION") {
-            if let Ok(n) = val.parse::<u32>() {
-                if n <= 1 {
-                    return n;
-                }
-            }
-        }
-        0 // normal animations
     }
 
     /// Check if a namespace pattern matches a full namespace name.
@@ -251,16 +425,25 @@ impl SettingsInterface {
         ns.insert(key.to_string(), value)
     }
 
-    /// Re-read settings from environment and return any that changed.
+    /// Re-read the effective configuration, theme CSS, and environment
+    /// overrides, and return any settings that changed.
     ///
     /// Returns a list of `(namespace, key, new_value)` tuples for each
     /// setting that differs from the currently cached value.
     pub fn refresh_from_env(&mut self) -> Vec<(String, String, OwnedValue)> {
-        if let Err(error) = knave_config::ConfigDocument::at_default_path() {
-            tracing::warn!(%error, "keeping the last valid portal appearance settings");
-            return Vec::new();
-        }
-        let fresh = Self::read_appearance_settings();
+        // Invalid edits keep the last valid appearance instead of the fallback.
+        let document = match knave_config::ConfigDocument::at_default_path() {
+            Ok(document) => document,
+            Err(error) => {
+                tracing::warn!(%error, "keeping the last valid portal appearance settings");
+                return Vec::new();
+            }
+        };
+        let fresh = Self::appearance_from_config(
+            document.config(),
+            data_home().as_deref(),
+            Overrides::from_env(),
+        );
         let mut changes = Vec::new();
 
         let current = self.settings.entry(NS_APPEARANCE.to_string()).or_default();
@@ -385,61 +568,271 @@ mod tests {
         assert!(appearance.contains_key("reduced-motion"));
     }
 
-    #[test]
-    fn test_detect_color_scheme_default() {
-        // Without any env vars set, should return 0 (no preference)
-        // Note: this test may be affected by the test runner's environment
-        let scheme = SettingsInterface::detect_color_scheme();
-        assert!(scheme <= 2);
+    fn config(source: &str) -> Config {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, source).unwrap();
+        knave_config::ConfigDocument::load(&path)
+            .unwrap()
+            .config()
+            .clone()
+    }
+
+    fn rgb(value: &OwnedValue) -> Rgb {
+        <(f64, f64, f64)>::try_from(value.try_clone().unwrap()).unwrap()
+    }
+
+    fn u32_setting(appearance: &HashMap<String, OwnedValue>, key: &str) -> u32 {
+        u32::try_from(appearance[key].try_clone().unwrap()).unwrap()
+    }
+
+    fn assert_rgb_close(actual: Rgb, expected: Rgb) {
+        for (a, e) in [
+            (actual.0, expected.0),
+            (actual.1, expected.1),
+            (actual.2, expected.2),
+        ] {
+            assert!((a - e).abs() < 1e-9, "{actual:?} != {expected:?}");
+        }
     }
 
     #[test]
-    fn theme_resolves_to_portal_color_scheme() {
-        // Note: an XDP_KNAVE_COLOR_SCHEME override would take precedence here.
+    fn color_scheme_follows_effective_knave_theme() {
+        let cases = [("dark", 1), ("light", 2), ("system", 1)];
+        for (mode, expected) in cases {
+            let config = config(&format!("[appearance.theme]\nmode = \"{mode}\"\n"));
+            let appearance =
+                SettingsInterface::appearance_from_config(&config, None, Overrides::default());
+            assert_eq!(u32_setting(&appearance, "color-scheme"), expected, "{mode}");
+        }
+        // Defaults (no explicit mode) never report "no preference".
+        let appearance = SettingsInterface::appearance_from_config(
+            &Config::default(),
+            None,
+            Overrides::default(),
+        );
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 1);
+    }
+
+    #[test]
+    fn environment_overrides_win_over_configuration() {
+        let config = config(
+            "[appearance.theme]\nmode = \"light\"\ncontrast = \"high\"\n[portal]\nreduced_motion = true\n",
+        );
+        let overrides = Overrides {
+            color_scheme: Some(0),
+            accent: Some((0.1, 0.2, 0.3)),
+            contrast: Some(0),
+            reduced_motion: Some(0),
+        };
+        let appearance = SettingsInterface::appearance_from_config(&config, None, overrides);
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 0);
+        assert_eq!(u32_setting(&appearance, "contrast"), 0);
+        assert_eq!(u32_setting(&appearance, "reduced-motion"), 0);
+        assert_rgb_close(rgb(&appearance["accent-color"]), (0.1, 0.2, 0.3));
+    }
+
+    #[test]
+    fn contrast_and_reduced_motion_follow_configuration() {
+        let config =
+            config("[appearance.theme]\ncontrast = \"high\"\n[portal]\nreduced_motion = true\n");
+        let appearance =
+            SettingsInterface::appearance_from_config(&config, None, Overrides::default());
+        assert_eq!(u32_setting(&appearance, "contrast"), 1);
+        assert_eq!(u32_setting(&appearance, "reduced-motion"), 1);
+
+        let appearance = SettingsInterface::appearance_from_config(
+            &Config::default(),
+            None,
+            Overrides::default(),
+        );
+        assert_eq!(u32_setting(&appearance, "contrast"), 0);
+        assert_eq!(u32_setting(&appearance, "reduced-motion"), 0);
+    }
+
+    #[test]
+    fn removed_portal_appearance_fields_are_not_honored() {
+        // Former [portal] overrides must not let the portal diverge from Knave.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[appearance.theme]\nmode = \"light\"\n[portal]\ncolor_scheme = 1\naccent_color = \"1,0,0\"\nhigh_contrast = true\n",
+        )
+        .unwrap();
+        let document = knave_config::ConfigDocument::load(&path).unwrap();
+        let appearance = SettingsInterface::appearance_from_config(
+            document.config(),
+            None,
+            Overrides::default(),
+        );
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 2);
+        assert_eq!(u32_setting(&appearance, "contrast"), 0);
+        assert_rgb_close(rgb(&appearance["accent-color"]), LIGHT_ACCENT);
+    }
+
+    #[test]
+    fn accent_defaults_to_bundled_knave_accent_by_mode() {
+        let data = tempfile::tempdir().unwrap();
+        let dark = config("[appearance.theme]\nmode = \"dark\"\n");
+        let light = config("[appearance.theme]\nmode = \"light\"\n");
+        let system = config("[appearance.theme]\nmode = \"system\"\n");
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            DARK_ACCENT,
+        );
+        assert_rgb_close(
+            theme_accent(&light.appearance, Some(data.path())),
+            LIGHT_ACCENT,
+        );
+        assert_rgb_close(theme_accent(&system.appearance, None), DARK_ACCENT);
+        assert_rgb_close(DARK_ACCENT, (96.0 / 255.0, 203.0 / 255.0, 237.0 / 255.0));
+        assert_rgb_close(LIGHT_ACCENT, (0.0, 122.0 / 255.0, 156.0 / 255.0));
+    }
+
+    #[test]
+    fn accent_reads_active_custom_theme_css() {
+        let data = tempfile::tempdir().unwrap();
+        let theme = data.path().join("knave/themes/custom");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(
+            theme.join("dark.css"),
+            ":root {\n  /* --accent: #ffffff; */\n  --accent: var(--primary);\n  --primary: #123456;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("light.css"),
+            ":root { --accent: rgb(255, 0, 51); }",
+        )
+        .unwrap();
+
+        let dark = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\n");
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            (18.0 / 255.0, 52.0 / 255.0, 86.0 / 255.0),
+        );
+        let light = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"light\"\n");
+        assert_rgb_close(
+            theme_accent(&light.appearance, Some(data.path())),
+            (1.0, 0.0, 51.0 / 255.0),
+        );
+        let paths = theme_watch_paths(&dark.appearance);
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.ends_with("dark.css") || path.ends_with("light.css"))
+        );
+    }
+
+    #[test]
+    fn accent_falls_back_when_theme_css_is_missing_unresolvable_or_invalid() {
+        let data = tempfile::tempdir().unwrap();
+        let theme = data.path().join("knave/themes/custom");
+        std::fs::create_dir_all(&theme).unwrap();
+        let dark = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\n");
+        let light = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"light\"\n");
+
+        // Missing CSS for the active mode.
+        assert_rgb_close(
+            theme_accent(&light.appearance, Some(data.path())),
+            LIGHT_ACCENT,
+        );
+        // A declaration that does not resolve to a color.
+        std::fs::write(
+            theme.join("dark.css"),
+            ":root { --accent: var(--missing); }",
+        )
+        .unwrap();
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            DARK_ACCENT,
+        );
+        // Invalid UTF-8.
+        std::fs::write(theme.join("dark.css"), [0xff, 0xfe]).unwrap();
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            DARK_ACCENT,
+        );
+        // Oversized CSS.
+        let mut large = String::from(":root { --accent: #ff0000; }");
+        large.push_str(&" ".repeat(MAX_THEME_CSS_BYTES as usize));
+        std::fs::write(theme.join("dark.css"), large).unwrap();
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            DARK_ACCENT,
+        );
+    }
+
+    #[test]
+    fn theme_css_path_rejects_unsafe_names() {
+        let data = Path::new("/data");
         assert_eq!(
-            SettingsInterface::resolve_color_scheme(knave_config::Theme::Dark, 0),
-            1
+            theme_css_path(data, "custom_theme-2", Theme::System),
+            Some(PathBuf::from("/data/knave/themes/custom_theme-2/dark.css"))
         );
         assert_eq!(
-            SettingsInterface::resolve_color_scheme(knave_config::Theme::Light, 0),
-            2
+            theme_css_path(data, "knave", Theme::Light),
+            Some(PathBuf::from("/data/knave/themes/knave/light.css"))
         );
-        // An explicit theme wins over the legacy [portal] color_scheme value.
-        assert_eq!(
-            SettingsInterface::resolve_color_scheme(knave_config::Theme::Light, 1),
-            2
+        assert_eq!(theme_css_path(data, "../outside", Theme::Dark), None);
+        assert_eq!(theme_css_path(data, "", Theme::Dark), None);
+    }
+
+    #[test]
+    fn css_accent_parses_supported_declarations() {
+        let close = |css: &str, expected: Rgb| assert_rgb_close(css_accent(css).unwrap(), expected);
+        close(":root { --accent: #fff; }", (1.0, 1.0, 1.0));
+        close(":root { --accent: #00ff0080; }", (0.0, 1.0, 0.0));
+        close(":root { --primary: #0000FF; }", (0.0, 0.0, 1.0));
+        close(
+            ":root { --accent: rgba(0 51 255 / 50%) !important; }",
+            (0.0, 0.2, 1.0),
         );
-    }
-
-    #[test]
-    fn system_theme_honors_legacy_color_scheme() {
-        assert_eq!(
-            SettingsInterface::resolve_color_scheme(knave_config::Theme::System, 2),
-            2
+        close(":root { --accent: rgb(100%, 0%, 0%); }", (1.0, 0.0, 0.0));
+        close(
+            ":root { --accent: var(--missing, #000000); }",
+            (0.0, 0.0, 0.0),
         );
-        // 0 falls through to GTK_THEME detection, which defaults to 0.
-        assert!(SettingsInterface::resolve_color_scheme(knave_config::Theme::System, 0) <= 2);
+        close(
+            ":root { --accent: #111111; }\n:root { --accent: #222222; }",
+            (34.0 / 255.0, 34.0 / 255.0, 34.0 / 255.0),
+        );
+        // --accent-hover and similar names must not be mistaken for --accent.
+        close(
+            ":root { --accent-hover: #ffffff; --accent: #000; }",
+            (0.0, 0.0, 0.0),
+        );
+        assert_eq!(css_accent(":root { --accent: red; }"), None);
+        assert_eq!(css_accent(":root { --accent: #12345; }"), None);
+        assert_eq!(css_accent(""), None);
     }
 
     #[test]
-    fn test_detect_accent_color_default() {
-        let (r, g, b) = SettingsInterface::detect_accent_color();
-        // Should be in valid range
-        assert!((0.0..=1.0).contains(&r));
-        assert!((0.0..=1.0).contains(&g));
-        assert!((0.0..=1.0).contains(&b));
+    fn unconfigured_fallback_keeps_environment_and_gtk_detection() {
+        let appearance = SettingsInterface::unconfigured_appearance(
+            Overrides::default(),
+            Some("Adwaita:dark".into()),
+        );
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 1);
+        let appearance = SettingsInterface::unconfigured_appearance(Overrides::default(), None);
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 0);
+        assert_rgb_close(rgb(&appearance["accent-color"]), UNCONFIGURED_ACCENT);
+        let overrides = Overrides {
+            color_scheme: Some(2),
+            ..Overrides::default()
+        };
+        let appearance =
+            SettingsInterface::unconfigured_appearance(overrides, Some("Adwaita:dark".into()));
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 2);
     }
 
     #[test]
-    fn test_detect_contrast_default() {
-        let contrast = SettingsInterface::detect_contrast();
-        assert!(contrast <= 1);
-    }
-
-    #[test]
-    fn test_detect_reduced_motion_default() {
-        let motion = SettingsInterface::detect_reduced_motion();
-        assert!(motion <= 1);
+    fn accent_triplet_override_is_validated() {
+        assert_eq!(parse_accent_triplet("0.1, 0.2,0.3"), Some((0.1, 0.2, 0.3)));
+        assert_eq!(parse_accent_triplet("2,-1,0.5"), Some((1.0, 0.0, 0.5)));
+        assert_eq!(parse_accent_triplet("0.1,0.2"), None);
+        assert_eq!(parse_accent_triplet("0.1,0.2,nan"), None);
+        assert_eq!(parse_accent_triplet("a,b,c"), None);
     }
 
     #[test]

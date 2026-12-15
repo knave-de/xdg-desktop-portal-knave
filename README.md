@@ -30,7 +30,7 @@ version.
 | Portal Interface | Version | Primary Protocol | Fallback |
 |------------------|---------|------------------|----------|
 | `ScreenCast` | v6 | ext-image-copy-capture-v1 (screen, window, workspaces) | wlr-screencopy-v1 |
-| `Settings` | v2 | Canonical Knave configuration | Environment / GTK_THEME |
+| `Settings` | v2 | Knave appearance and active theme | Environment / GTK_THEME |
 | `Screenshot` | v2 | Interactive monitor capture to PNG | -- |
 | `GlobalShortcuts` | v2 | Villain desktop shortcut registry | -- |
 | `Background` | v2 | Shell consent dialog and compositor window state | Autostart is unavailable |
@@ -180,20 +180,29 @@ RUST_LOG=xdg_desktop_portal_knave=debug xdg-desktop-portal-knave
 ## Configuration
 
 Canonical preferences live in `~/.config/knave/config.toml` (honoring
-`XDG_CONFIG_HOME`). Existing files without `[portal]` receive defaults:
+`XDG_CONFIG_HOME`), merged over the system layers in `$XDG_CONFIG_DIRS`. The
+Settings portal mirrors Knave's effective appearance rather than keeping its
+own theme settings:
+
+- `color-scheme` follows `[appearance.theme] mode`; `system` resolves to dark,
+  as on every Knave surface, so applications see 1 (dark) or 2 (light).
+- `contrast` follows `[appearance.theme] contrast`.
+- `accent-color` is the active theme's `--accent` (or `--primary`) from
+  `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css`, falling back to the
+  bundled Knave accent for the mode (`#60CBED` dark, `#007A9C` light).
+
+The remaining `[portal]` options are:
 
 ```toml
 [portal]
 enabled = true
-color_scheme = 0
-accent_color = "0.21,0.52,0.89"
-high_contrast = false
 reduced_motion = false
 ```
 
-Appearance changes emit SettingChanged through a directory inotify subscription;
-invalid edits retain the last valid settings. `enabled` applies on session startup.
-Explicit environment overrides are still supported:
+Changes to the user or system configuration and to the active theme CSS emit
+SettingChanged through inotify; invalid configuration edits retain the last
+valid settings. `enabled` applies on session startup. Explicit environment
+overrides take precedence over the configuration.
 
 Settings use the `XDP_KNAVE_*` prefix. For migration, the former
 `XDP_GENERIC_*` names are accepted when the matching Knave-prefixed setting is
@@ -203,10 +212,10 @@ unset; Knave-prefixed values take precedence.
 
 | Variable | Values | Default | Description |
 |----------|--------|---------|-------------|
-| `XDP_KNAVE_COLOR_SCHEME` | `0` / `1` / `2` | `0` | Color scheme: 0 = detect from GTK_THEME, 1 = dark, 2 = light |
-| `XDP_KNAVE_ACCENT_COLOR` | `r,g,b` floats | `0.21,0.52,0.89` | Accent color as comma-separated RGB floats (0.0-1.0) |
-| `XDP_KNAVE_CONTRAST` | `0` / `1` | `0` | High contrast mode: 0 = normal, 1 = high |
-| `XDP_KNAVE_REDUCED_MOTION` | `0` / `1` | `0` | Reduced motion: 0 = normal, 1 = reduced |
+| `XDP_KNAVE_COLOR_SCHEME` | `0` / `1` / `2` | Knave theme mode | Color scheme: 0 = no preference, 1 = dark, 2 = light |
+| `XDP_KNAVE_ACCENT_COLOR` | `r,g,b` floats | Active theme accent | Accent color as comma-separated RGB floats (0.0-1.0) |
+| `XDP_KNAVE_CONTRAST` | `0` / `1` | Knave theme contrast | High contrast mode: 0 = normal, 1 = high |
+| `XDP_KNAVE_REDUCED_MOTION` | `0` / `1` | `[portal] reduced_motion` | Reduced motion: 0 = normal, 1 = reduced |
 
 ### Inherited input options (not advertised by Knave)
 

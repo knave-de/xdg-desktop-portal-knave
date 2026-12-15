@@ -85,6 +85,7 @@ mod picker;
 pub mod pipewire;
 pub mod services;
 pub mod session;
+mod settings_watch;
 pub mod types;
 pub mod wayland;
 
@@ -1005,102 +1006,54 @@ impl PortalBackend {
         );
     }
 
-    /// Watch canonical configuration writes, including atomic rename, without polling.
+    /// Watch the configuration layers and active theme CSS without polling.
+    ///
+    /// Each relevant event re-arms the watch set before refreshing, so a theme
+    /// switch or a newly created directory is followed without losing writes.
     async fn monitor_settings_changes(connection: zbus::Connection) {
-        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
-        use std::os::fd::{AsFd, AsRawFd};
-        struct Watch(Inotify);
-        impl AsRawFd for Watch {
-            fn as_raw_fd(&self) -> std::os::fd::RawFd {
-                self.0.as_fd().as_raw_fd()
-            }
-        }
-        let setup = || -> anyhow::Result<_> {
-            let path = knave_config::ConfigDocument::default_path()?;
-            let directory = path
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("config has no parent"))?;
-            std::fs::create_dir_all(directory)?;
-            let notify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
-            notify.add_watch(
-                directory,
-                AddWatchFlags::IN_CLOSE_WRITE
-                    | AddWatchFlags::IN_MOVED_TO
-                    | AddWatchFlags::IN_DELETE,
-            )?;
-            for system_path in knave_config::ConfigDocument::system_paths() {
-                if let Some(parent) = system_path.parent().filter(|parent| parent.is_dir())
-                    && let Err(error) = notify.add_watch(
-                        parent,
-                        AddWatchFlags::IN_CLOSE_WRITE
-                            | AddWatchFlags::IN_MOVED_TO
-                            | AddWatchFlags::IN_DELETE,
-                    )
-                {
-                    tracing::warn!(%error, path = %system_path.display(), "system appearance watch unavailable");
+        let mut dirty = false;
+        loop {
+            let watcher = match settings_watch::SettingsWatcher::arm() {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    tracing::warn!(%error, "appearance watcher unavailable");
+                    return;
                 }
-            }
-            // SAFETY: Watch exclusively owns the inotify descriptor. It is never
-            // closed or replaced before AsyncFd deregisters and drops its inner value.
-            #[expect(
-                unsafe_code,
-                reason = "Owned inotify descriptor remains valid while registered"
-            )]
-            let notify = unsafe { tokio::io::unix::AsyncFd::register(Watch(notify))? };
-            Ok((notify, path))
-        };
-        let (notify, path) = match setup() {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(%error, "appearance watcher unavailable");
+            };
+            if dirty && !Self::publish_settings_changes(&connection).await {
                 return;
             }
-        };
-        loop {
-            let Ok(mut ready) = notify.readable().await else {
-                break;
-            };
-            let events = match ready.try_io(|inner| {
-                inner
-                    .get_ref()
-                    .0
-                    .read_events()
-                    .map_err(std::io::Error::from)
-            }) {
-                Ok(Ok(events)) => events,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "appearance watcher failed");
-                    break;
-                }
-                Err(_) => continue,
-            };
-            if !events
-                .iter()
-                .any(|event| event.name.as_deref() == path.file_name())
-            {
-                continue;
+            if !watcher.changed().await {
+                return;
             }
-            let Ok(iface) = connection
-                .object_server()
-                .interface::<_, dbus::SettingsInterface>("/org/freedesktop/portal/desktop")
-                .await
-            else {
-                break;
-            };
-            let changes = iface.get_mut().await.refresh_from_env();
-            for (namespace, key, value) in changes {
-                if let Err(error) = dbus::SettingsInterface::setting_changed(
-                    iface.signal_emitter(),
-                    &namespace,
-                    &key,
-                    value,
-                )
-                .await
-                {
-                    tracing::warn!(%error, "could not emit appearance update");
-                }
+            dirty = true;
+        }
+    }
+
+    /// Refresh cached appearance and emit `SettingChanged`; false once the
+    /// Settings interface is gone.
+    async fn publish_settings_changes(connection: &zbus::Connection) -> bool {
+        let Ok(iface) = connection
+            .object_server()
+            .interface::<_, dbus::SettingsInterface>("/org/freedesktop/portal/desktop")
+            .await
+        else {
+            return false;
+        };
+        let changes = iface.get_mut().await.refresh_from_env();
+        for (namespace, key, value) in changes {
+            if let Err(error) = dbus::SettingsInterface::setting_changed(
+                iface.signal_emitter(),
+                &namespace,
+                &key,
+                value,
+            )
+            .await
+            {
+                tracing::warn!(%error, "could not emit appearance update");
             }
         }
+        true
     }
 
     /// Periodically clean up stale sessions.

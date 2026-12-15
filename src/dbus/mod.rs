@@ -39,6 +39,7 @@ pub use screencast::ScreenCastInterface;
 pub use screenshot::ScreenshotInterface;
 pub use session::SessionInterface;
 pub use settings::SettingsInterface;
+pub(crate) use settings::theme_watch_paths;
 use zbus::zvariant::OwnedValue;
 
 /// Portal response codes.
