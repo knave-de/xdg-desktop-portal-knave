@@ -16,7 +16,7 @@
 //!
 //! `org.gnome.desktop.wm.preferences` `button-layout` follows
 //! `[session] window_controls` (and titlebars while it is `auto`). GTK reads
-//! this key through the portal, so running apps follow changes live.
+//! this key through the portal, so GTK4 and sandboxed apps follow changes live.
 //!
 //! Environment variables override the configuration with sensible defaults:
 //!
@@ -55,38 +55,40 @@ impl Default for SettingsInterface {
 impl SettingsInterface {
     /// Create a new Settings interface with values read from the environment.
     pub fn new() -> Self {
+        let document = knave_config::ConfigDocument::at_default_path()
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not read the Knave GTK button layout"),
+            )
+            .ok();
         Self {
-            settings: Self::read_settings(),
+            settings: Self::read_settings(
+                document.as_ref().map(knave_config::ConfigDocument::config),
+            ),
         }
     }
 
-    fn read_settings() -> HashMap<String, HashMap<String, OwnedValue>> {
+    /// Without a readable configuration the window-manager key is left unset,
+    /// so the frontend falls back to the next Settings backend.
+    fn read_settings(
+        config: Option<&knave_config::Config>,
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
         let mut settings = HashMap::new();
         settings.insert(NS_APPEARANCE.to_string(), Self::read_appearance_settings());
-        if let Some(preferences) = Self::read_wm_preferences() {
-            settings.insert(NS_WM_PREFERENCES.to_string(), preferences);
+        if let Some(config) = config {
+            settings.insert(NS_WM_PREFERENCES.to_string(), Self::wm_preferences(config));
         }
         settings
     }
 
-    /// Read the GTK button layout the Knave session applies.
+    /// The GTK button layout the Knave session applies.
     ///
     /// The session also publishes this layout through a dconf policy, but
-    /// other portal backends never reload that policy after it changes.
-    /// Serving it here keeps running apps in step. Without a readable
-    /// configuration the key is left unset so other backends still answer.
-    fn read_wm_preferences() -> Option<HashMap<String, OwnedValue>> {
-        let document = match knave_config::ConfigDocument::at_default_path() {
-            Ok(document) => document,
-            Err(error) => {
-                tracing::warn!(%error, "could not read the Knave GTK button layout");
-                return None;
-            }
-        };
-        let layout =
-            OwnedValue::try_from(Value::from(document.config().effective_gtk_button_layout()))
-                .ok()?;
-        Some(HashMap::from([("button-layout".to_string(), layout)]))
+    /// long-running processes, including other portal backends, never reload
+    /// that policy after it changes. Serving it here lets apps that read
+    /// settings through the portal follow changes live.
+    fn wm_preferences(config: &knave_config::Config) -> HashMap<String, OwnedValue> {
+        let layout = zvariant::Str::from_static(config.effective_gtk_button_layout());
+        HashMap::from([("button-layout".to_string(), OwnedValue::from(layout))])
     }
 
     /// Read appearance settings from environment variables and defaults.
@@ -263,9 +265,15 @@ impl SettingsInterface {
     /// - `"org.freedesktop"` matches `"org.freedesktop.appearance"` (prefix + dot)
     /// - `"org.freedesktop"` does NOT match `"org.freedesktopXYZ"` (no dot boundary)
     /// - Empty string matches everything
+    /// - A trailing `*` globs: `"org.gnome.*"` matches `"org.gnome.desktop.wm.preferences"`
+    ///
+    /// GTK reads its settings with `ReadAll(["org.gnome.*", ...])`.
     fn namespace_matches(pattern: &str, full_ns: &str) -> bool {
         if pattern.is_empty() {
             return true;
+        }
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            return full_ns.starts_with(prefix);
         }
         if full_ns == pattern {
             return true;
@@ -292,11 +300,14 @@ impl SettingsInterface {
     /// Returns a list of `(namespace, key, new_value)` tuples for each
     /// setting that differs from the currently cached value.
     pub fn refresh_from_env(&mut self) -> Vec<(String, String, OwnedValue)> {
-        if let Err(error) = knave_config::ConfigDocument::at_default_path() {
-            tracing::warn!(%error, "keeping the last valid portal appearance settings");
-            return Vec::new();
-        }
-        self.apply(Self::read_settings())
+        let document = match knave_config::ConfigDocument::at_default_path() {
+            Ok(document) => document,
+            Err(error) => {
+                tracing::warn!(%error, "keeping the last valid portal appearance settings");
+                return Vec::new();
+            }
+        };
+        self.apply(Self::read_settings(Some(document.config())))
     }
 
     /// Cache fresh settings and return the values that changed.
@@ -517,6 +528,22 @@ mod tests {
     }
 
     #[test]
+    fn test_namespace_matches_trailing_glob() {
+        assert!(SettingsInterface::namespace_matches(
+            "org.gnome.*",
+            "org.gnome.desktop.wm.preferences"
+        ));
+        assert!(SettingsInterface::namespace_matches(
+            "*",
+            "org.freedesktop.appearance"
+        ));
+        assert!(!SettingsInterface::namespace_matches(
+            "org.gnome.*",
+            "org.freedesktop.appearance"
+        ));
+    }
+
+    #[test]
     fn test_namespace_matches_empty_matches_all() {
         assert!(SettingsInterface::namespace_matches(
             "",
@@ -537,17 +564,34 @@ mod tests {
     }
 
     #[test]
-    fn button_layout_follows_knave_configuration() {
-        let iface = SettingsInterface::new();
-        let Ok(document) = knave_config::ConfigDocument::at_default_path() else {
-            assert!(!iface.settings.contains_key(NS_WM_PREFERENCES));
-            return;
+    fn button_layout_follows_window_controls_and_titlebars() {
+        use knave_config::{
+            Config, GTK_BUTTON_LAYOUT_NONE, GTK_BUTTON_LAYOUT_STANDARD, WindowControlsPolicy,
         };
-        let layout: String = iface.settings[NS_WM_PREFERENCES]["button-layout"]
-            .clone()
-            .try_into()
-            .unwrap();
-        assert_eq!(layout, document.config().effective_gtk_button_layout());
+        for (titlebars, policy, expected) in [
+            (true, WindowControlsPolicy::Auto, GTK_BUTTON_LAYOUT_STANDARD),
+            (false, WindowControlsPolicy::Auto, GTK_BUTTON_LAYOUT_NONE),
+            (
+                false,
+                WindowControlsPolicy::Standard,
+                GTK_BUTTON_LAYOUT_STANDARD,
+            ),
+            (true, WindowControlsPolicy::None, GTK_BUTTON_LAYOUT_NONE),
+        ] {
+            let mut config = Config::default();
+            config.compositor.titlebar.enabled = titlebars;
+            config.session.window_controls = policy;
+            let layout: String = SettingsInterface::wm_preferences(&config)["button-layout"]
+                .clone()
+                .try_into()
+                .unwrap();
+            assert_eq!(layout, expected);
+        }
+    }
+
+    #[test]
+    fn unreadable_configuration_leaves_button_layout_unset() {
+        assert!(!SettingsInterface::read_settings(None).contains_key(NS_WM_PREFERENCES));
     }
 
     #[test]
