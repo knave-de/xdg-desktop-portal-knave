@@ -14,6 +14,10 @@
 //! no preference and still honors `[portal] color_scheme`. The
 //! portal watches the file and re-publishes `SettingChanged` when it is saved.
 //!
+//! `org.gnome.desktop.wm.preferences` `button-layout` follows
+//! `[session] window_controls` (and titlebars while it is `auto`). GTK reads
+//! this key through the portal, so running apps follow changes live.
+//!
 //! Environment variables override the configuration with sensible defaults:
 //!
 //! - `XDP_KNAVE_COLOR_SCHEME` — `0` (default), `1` (dark), `2` (light)
@@ -33,6 +37,9 @@ use zbus::{
 /// The freedesktop appearance namespace.
 const NS_APPEARANCE: &str = "org.freedesktop.appearance";
 
+/// The GNOME window-manager namespace GTK reads its titlebar button layout from.
+const NS_WM_PREFERENCES: &str = "org.gnome.desktop.wm.preferences";
+
 /// Settings portal interface implementation.
 pub struct SettingsInterface {
     /// Cached settings organized by namespace → key → value.
@@ -48,9 +55,38 @@ impl Default for SettingsInterface {
 impl SettingsInterface {
     /// Create a new Settings interface with values read from the environment.
     pub fn new() -> Self {
+        Self {
+            settings: Self::read_settings(),
+        }
+    }
+
+    fn read_settings() -> HashMap<String, HashMap<String, OwnedValue>> {
         let mut settings = HashMap::new();
         settings.insert(NS_APPEARANCE.to_string(), Self::read_appearance_settings());
-        Self { settings }
+        if let Some(preferences) = Self::read_wm_preferences() {
+            settings.insert(NS_WM_PREFERENCES.to_string(), preferences);
+        }
+        settings
+    }
+
+    /// Read the GTK button layout the Knave session applies.
+    ///
+    /// The session also publishes this layout through a dconf policy, but
+    /// other portal backends never reload that policy after it changes.
+    /// Serving it here keeps running apps in step. Without a readable
+    /// configuration the key is left unset so other backends still answer.
+    fn read_wm_preferences() -> Option<HashMap<String, OwnedValue>> {
+        let document = match knave_config::ConfigDocument::at_default_path() {
+            Ok(document) => document,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the Knave GTK button layout");
+                return None;
+            }
+        };
+        let layout =
+            OwnedValue::try_from(Value::from(document.config().effective_gtk_button_layout()))
+                .ok()?;
+        Some(HashMap::from([("button-layout".to_string(), layout)]))
     }
 
     /// Read appearance settings from environment variables and defaults.
@@ -260,18 +296,22 @@ impl SettingsInterface {
             tracing::warn!(%error, "keeping the last valid portal appearance settings");
             return Vec::new();
         }
-        let fresh = Self::read_appearance_settings();
-        let mut changes = Vec::new();
+        self.apply(Self::read_settings())
+    }
 
-        let current = self.settings.entry(NS_APPEARANCE.to_string()).or_default();
-        for (key, new_val) in &fresh {
-            let changed = match current.get(key) {
-                Some(old_val) => old_val != new_val,
-                None => true,
-            };
-            if changed {
-                changes.push((NS_APPEARANCE.to_string(), key.clone(), new_val.clone()));
-                current.insert(key.clone(), new_val.clone());
+    /// Cache fresh settings and return the values that changed.
+    fn apply(
+        &mut self,
+        fresh: HashMap<String, HashMap<String, OwnedValue>>,
+    ) -> Vec<(String, String, OwnedValue)> {
+        let mut changes = Vec::new();
+        for (namespace, fresh) in fresh {
+            let current = self.settings.entry(namespace.clone()).or_default();
+            for (key, new_val) in fresh {
+                if current.get(&key) != Some(&new_val) {
+                    changes.push((namespace.clone(), key.clone(), new_val.clone()));
+                    current.insert(key, new_val);
+                }
             }
         }
 
@@ -494,6 +534,47 @@ mod tests {
         let val = iface.settings[NS_APPEARANCE].get("color-scheme").unwrap();
         let scheme: u32 = val.try_into().unwrap();
         assert_eq!(scheme, 1);
+    }
+
+    #[test]
+    fn button_layout_follows_knave_configuration() {
+        let iface = SettingsInterface::new();
+        let Ok(document) = knave_config::ConfigDocument::at_default_path() else {
+            assert!(!iface.settings.contains_key(NS_WM_PREFERENCES));
+            return;
+        };
+        let layout: String = iface.settings[NS_WM_PREFERENCES]["button-layout"]
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(layout, document.config().effective_gtk_button_layout());
+    }
+
+    #[test]
+    fn refresh_reports_only_changed_settings() {
+        let mut iface = SettingsInterface {
+            settings: HashMap::new(),
+        };
+        let layout = |value: &str| {
+            HashMap::from([(
+                NS_WM_PREFERENCES.to_string(),
+                HashMap::from([(
+                    "button-layout".to_string(),
+                    OwnedValue::try_from(Value::from(value)).unwrap(),
+                )]),
+            )])
+        };
+
+        let changes = iface.apply(layout(knave_config::GTK_BUTTON_LAYOUT_STANDARD));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, NS_WM_PREFERENCES);
+        assert_eq!(changes[0].1, "button-layout");
+        let unchanged = iface.apply(layout(knave_config::GTK_BUTTON_LAYOUT_STANDARD));
+        assert_eq!(unchanged.len(), 0);
+
+        let changes = iface.apply(layout(knave_config::GTK_BUTTON_LAYOUT_NONE));
+        let value: String = changes[0].2.clone().try_into().unwrap();
+        assert_eq!(value, knave_config::GTK_BUTTON_LAYOUT_NONE);
     }
 
     #[test]
