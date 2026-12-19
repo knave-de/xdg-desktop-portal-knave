@@ -32,6 +32,21 @@ grep -qx 'target=x86_64-unknown-linux-gnu' "$bundle/BUILDINFO" || fail "BUILDINF
 grep -qx 'distro=any' "$bundle/BUILDINFO" || fail "BUILDINFO distro mismatch"
 grep -qx 'distro_version=any' "$bundle/BUILDINFO" || fail "BUILDINFO distro_version mismatch"
 
+# The coordinated nightly overrides what BUILDINFO records and names the
+# archive after its own tag; invalid overrides must be refused.
+nightly_tag=v0.0.0-nightly.20260101.1
+nightly_stem=xdg-desktop-portal-knave-$nightly_tag-linux-x86_64
+trap 'rm -rf -- "$work" dist "$stem.tar.gz" "$nightly_stem.tar.gz" SHA256SUMS.txt' EXIT
+KNAVE_RELEASE_VERSION=0.0.0-nightly.20260101.1 KNAVE_RELEASE_TAG=nightly KNAVE_CORE=$nightly_tag \
+    bash scripts/package-release.sh "$nightly_tag"
+tar -C "$work" -xzf "$nightly_stem.tar.gz"
+for line in version=0.0.0-nightly.20260101.1 tag=nightly "knave_core=$nightly_tag"; do
+    grep -qx "$line" "$work/$nightly_stem/BUILDINFO" || fail "BUILDINFO override $line missing"
+done
+if KNAVE_RELEASE_TAG='not valid' bash scripts/package-release.sh "$tag" 2>/dev/null; then
+    fail "an invalid KNAVE_RELEASE_TAG override should be refused"
+fi
+
 # The website installer keeps only install.sh and BUILDINFO for offline
 # uninstall, so uninstall must not need any other bundle file.
 offline=$work/offline
