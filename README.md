@@ -158,10 +158,12 @@ cd xdg-desktop-portal-knave-<tag>-linux-x86_64
 writable. `install.sh` never builds anything; after a user install or uninstall
 it reloads the user systemd manager and D-Bus service discovery when reachable
 and otherwise prints a warning (`--no-reload` skips this). The bundle's
-`BUILDINFO` records the package version, commit and the `knave-de/knave`
-revision (`knave_core`) it was built against; install matching component
-releases only. The bundle links against system `libpipewire` and
-`libxkbcommon`, so install their runtime packages first.
+`BUILDINFO` holds `name`, `version`, `tag`, `commit`, `knave_core` (the
+`knave-de/knave` revision it was built against; install matching component
+releases only), `knave_ui`, `target`, `distro` and `distro_version` as
+`key=value` lines. `--uninstall` needs only `install.sh` and `BUILDINFO`, and
+unknown flags exit with status 2. The bundle links against system
+`libpipewire` and `libxkbcommon`, so install their runtime packages first.
 
 ## Running
 

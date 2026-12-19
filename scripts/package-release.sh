@@ -80,7 +80,7 @@ cp data/knave.portal data/knave-portals.conf "$stage/data/"
 cp scripts/install-release.sh "$stage/install.sh"
 chmod 755 "$stage/install.sh"
 cp LICENSE-MIT LICENSE-APACHE README.md THIRD_PARTY_NOTICES.md "$stage/"
-printf 'name=%s\nversion=%s\ntag=%s\ncommit=%s\nknave_core=%s\nknave_ui=%s\ntarget=x86_64-unknown-linux-gnu\n' \
+printf 'name=%s\nversion=%s\ntag=%s\ncommit=%s\nknave_core=%s\nknave_ui=%s\ntarget=x86_64-unknown-linux-gnu\ndistro=any\ndistro_version=any\n' \
     "$name" "$version" "$tag" "$commit" "$knave_core" "$knave_ui" >"$stage/BUILDINFO"
 
 # Fixed ordering, ownership and mtime so the same commit packs identically.

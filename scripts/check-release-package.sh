@@ -20,12 +20,23 @@ sha256sum -c SHA256SUMS.txt
 tar -C "$work" -xzf "$stem.tar.gz"
 bundle=$work/$stem
 
-for key in name version tag commit knave_core knave_ui target; do
-    grep -q "^$key=." "$bundle/BUILDINFO" || fail "BUILDINFO lacks $key"
+expected_keys=(name version tag commit knave_core knave_ui target distro distro_version)
+mapfile -t actual_keys < <(cut -d= -f1 "$bundle/BUILDINFO")
+[[ ${actual_keys[*]} == "${expected_keys[*]}" ]] || fail "BUILDINFO keys are '${actual_keys[*]}'"
+for key in "${expected_keys[@]}"; do
+    grep -q "^$key=." "$bundle/BUILDINFO" || fail "BUILDINFO lacks a value for $key"
 done
-[[ $(wc -l <"$bundle/BUILDINFO") -eq 7 ]] || fail "BUILDINFO must have exactly 7 keys"
 grep -qx "tag=$tag" "$bundle/BUILDINFO" || fail "BUILDINFO tag mismatch"
 grep -qE '^commit=[0-9a-f]{40}$' "$bundle/BUILDINFO" || fail "BUILDINFO commit is not a full sha"
+grep -qx 'target=x86_64-unknown-linux-gnu' "$bundle/BUILDINFO" || fail "BUILDINFO target mismatch"
+grep -qx 'distro=any' "$bundle/BUILDINFO" || fail "BUILDINFO distro mismatch"
+grep -qx 'distro_version=any' "$bundle/BUILDINFO" || fail "BUILDINFO distro_version mismatch"
+
+# The website installer keeps only install.sh and BUILDINFO for offline
+# uninstall, so uninstall must not need any other bundle file.
+offline=$work/offline
+mkdir -p "$offline"
+cp "$bundle/install.sh" "$bundle/BUILDINFO" "$offline/"
 
 # Never reach a real session: no bus, no runtime dir, and --no-reload.
 clean_env=(env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR)
@@ -78,14 +89,14 @@ if [[ -x target/release/xdg-desktop-portal-knave ]]; then
         "$stage$home/.config/systemd/user/xdg-desktop-portal-knave.service" || fail "install.py differs for the unit"
 fi
 
-"${clean_env[@]}" "${export_user[@]}" "$bundle/install.sh" --user --uninstall --no-reload
+"${clean_env[@]}" "${export_user[@]}" "$offline/install.sh" --user --uninstall --no-reload
 assert_removed "$home/.local" "$home/.config/systemd/user"
 
 # --system into a writable temporary PREFIX (no sudo needed).
 prefix=$work/prefix
 "${clean_env[@]}" "HOME=$home" "PREFIX=$prefix" "$bundle/install.sh" --system
 assert_installed "$prefix" "$prefix/lib/systemd/user"
-"${clean_env[@]}" "HOME=$home" "PREFIX=$prefix" "$bundle/install.sh" --system --uninstall
+"${clean_env[@]}" "HOME=$home" "PREFIX=$prefix" "$offline/install.sh" --system --uninstall
 assert_removed "$prefix" "$prefix/lib/systemd/user"
 
 printf 'Release package smoke test passed (%s)\n' "$stem"
