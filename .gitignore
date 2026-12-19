@@ -1,2 +1,5 @@
 /target
 .claude/
+/dist/
+/xdg-desktop-portal-knave-*.tar.gz
+/SHA256SUMS.txt

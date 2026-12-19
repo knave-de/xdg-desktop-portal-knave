@@ -138,6 +138,31 @@ not enable a global startup service. Existing user routing overrides are preserv
 Use `--prefix PATH --destdir STAGE` for packaging; generated paths refer to PATH,
 not STAGE. Uninstall with `./scripts/install.py --user --uninstall`.
 
+### Installing from a release tarball
+
+Releases ship a prebuilt `x86_64` Linux bundle, so no Rust toolchain is needed.
+Download `xdg-desktop-portal-knave-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS.txt`
+from the GitHub release, then:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf xdg-desktop-portal-knave-<tag>-linux-x86_64.tar.gz
+cd xdg-desktop-portal-knave-<tag>-linux-x86_64
+./install.sh --user          # or: PREFIX=/usr/local ./install.sh --system
+./install.sh --user --uninstall
+```
+
+`--user` (the default) installs to the same locations as the table above.
+`--system` installs below `$PREFIX` (default `/usr/local`), puts the unit in
+`$PREFIX/lib/systemd/user`, and uses `sudo` only if the destination is not
+writable. `install.sh` never builds anything; after a user install or uninstall
+it reloads the user systemd manager and D-Bus service discovery when reachable
+and otherwise prints a warning (`--no-reload` skips this). The bundle's
+`BUILDINFO` records the package version, commit and the `knave-de/knave`
+revision (`knave_core`) it was built against; install matching component
+releases only. The bundle links against system `libpipewire` and
+`libxkbcommon`, so install their runtime packages first.
+
 ## Running
 
 A direct Knave session exports `XDG_CURRENT_DESKTOP=Knave:Villain`, its Wayland
