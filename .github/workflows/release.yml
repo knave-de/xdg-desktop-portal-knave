@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate release tag and package version
+        id: validate
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag '$tag' must match ^v[0-9]+\.[0-9]+\.[0-9]+$ (pre-release suffixes are not allowed)." >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          pkg_name=$(python3 - "$version" <<'PY'
+          import sys
+          import tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              pkg = tomllib.load(f)["package"]
+
+          actual = pkg.get("version")
+          if actual != expected:
+              raise SystemExit(
+                  f"Cargo.toml package.version {actual!r} does not match release tag version {expected!r}."
+              )
+          print(pkg["name"])
+          PY
+          )
+          echo "pkg_name=${pkg_name}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce official Knave UI and tagged library versions
+        uses: knave-de/.github/actions/check-dependencies@master
+        with:
+          channel: stable
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libpipewire-0.3-dev libspa-0.2-dev libwayland-dev libxkbcommon-dev libclang-dev
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --all-features --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      # The backend has no --version flag (running it starts the D-Bus
+      # service), so the release binary is checked on a private bus instead.
+      - name: Smoke-test release binary on a private bus
+        run: python3 scripts/check-startup.py target/release/xdg-desktop-portal-knave
+
+      - name: Package release archive
+        run: bash scripts/package-release.sh "${GITHUB_REF_NAME}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pkg_name="${{ steps.validate.outputs.pkg_name }}"
+          version="${{ steps.validate.outputs.version }}"
+          archive="${pkg_name}-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          if [ -f CHANGELOG.md ] && python3 - "$version" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          notes = match.group(1).strip() if match else ""
+          if not notes:
+              sys.exit(1)
+          pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+          then
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${pkg_name} ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              "$archive" \
+              SHA256SUMS.txt
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${pkg_name} ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              "$archive" \
+              SHA256SUMS.txt
+          fi

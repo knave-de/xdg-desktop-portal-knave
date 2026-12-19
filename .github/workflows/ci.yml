@@ -105,3 +105,5 @@ jobs:
             libpipewire-0.3-dev libspa-0.2-dev libwayland-dev libxkbcommon-dev libclang-dev
       - name: Build distributable service binaries
         run: cargo build --workspace --release --all-features --locked
+      - name: Smoke-test release packaging and installer
+        run: bash scripts/check-release-package.sh

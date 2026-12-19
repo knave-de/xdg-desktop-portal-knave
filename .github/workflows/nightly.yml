@@ -1,0 +1,119 @@
+name: Nightly Release
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly:
+    # Nightlies are built from the default branch only, also for manual runs.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check for new commits and compute nightly version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            existing=$(git tag --points-at HEAD 'v*-nightly.*')
+            if [ -n "$existing" ]; then
+              echo "HEAD already has nightly tag ($existing); skipping scheduled build."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          mapfile -t pkg_info < <(python3 -c '
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              pkg = tomllib.load(f)["package"]
+          print(pkg["name"])
+          print(pkg["version"])
+          ')
+          pkg_name="${pkg_info[0]}"
+          base_version="${pkg_info[1]}"
+          date_utc=$(date -u +%Y%m%d)
+          version="${base_version}-nightly.${date_utc}.${GITHUB_RUN_NUMBER}"
+          tag="v${version}"
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "pkg_name=${pkg_name}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Check dependency policy
+        if: steps.meta.outputs.skip != 'true'
+        uses: knave-de/.github/actions/check-dependencies@master
+        with:
+          channel: nightly
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.meta.outputs.skip != 'true'
+        with:
+          components: rustfmt, clippy
+
+      - name: Install system dependencies
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libpipewire-0.3-dev libspa-0.2-dev libwayland-dev libxkbcommon-dev libclang-dev
+
+      - name: Check formatting
+        if: steps.meta.outputs.skip != 'true'
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        if: steps.meta.outputs.skip != 'true'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run tests
+        if: steps.meta.outputs.skip != 'true'
+        run: cargo test --workspace --all-features --locked
+
+      - name: Build release binary
+        if: steps.meta.outputs.skip != 'true'
+        run: cargo build --release --locked
+
+      # The backend has no --version flag (running it starts the D-Bus
+      # service), so the release binary is checked on a private bus instead.
+      - name: Smoke-test release binary on a private bus
+        if: steps.meta.outputs.skip != 'true'
+        run: python3 scripts/check-startup.py target/release/xdg-desktop-portal-knave
+
+      - name: Package release archive
+        if: steps.meta.outputs.skip != 'true'
+        run: bash scripts/package-release.sh "${{ steps.meta.outputs.tag }}"
+
+      - name: Create GitHub Nightly Pre-release
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pkg_name="${{ steps.meta.outputs.pkg_name }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          archive="${pkg_name}-${tag}-linux-x86_64.tar.gz"
+          gh release create "$tag" \
+            --prerelease \
+            --target "${GITHUB_SHA}" \
+            --title "${pkg_name} ${tag}" \
+            --generate-notes \
+            "$archive" \
+            SHA256SUMS.txt
