@@ -145,7 +145,9 @@ activation untouched. Start a new direct Knave session after installing; do not
 restart the host desktop's portals to test a nested compositor.
 
 Knave defaults route Settings, ScreenCast and Screenshot here, with `gtk` for
-remaining dialogs (requires `xdg-desktop-portal-gtk`). An optional user override is
+remaining dialogs (requires `xdg-desktop-portal-gtk`). File dialogs route to
+`knavefiles` (Knave Files) first and fall back to `gtk` when it is not
+installed. An optional user override is
 `~/.config/xdg-desktop-portal/knave-portals.conf`:
 
 ```ini
@@ -156,7 +158,11 @@ org.freedesktop.impl.portal.Settings=knave
 org.freedesktop.impl.portal.Screenshot=knave
 org.freedesktop.impl.portal.GlobalShortcuts=knave
 org.freedesktop.impl.portal.Background=knave
+org.freedesktop.impl.portal.FileChooser=knavefiles;gtk
 ```
+
+To opt out of Knave Files for file dialogs, replace its FileChooser entry with
+`org.freedesktop.impl.portal.FileChooser=gtk` (or `none`).
 
 ### Automatic Activation
 
