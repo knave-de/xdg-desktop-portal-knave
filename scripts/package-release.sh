@@ -67,6 +67,18 @@ PY
 )
 IFS=$'\t' read -r version knave_core knave_ui <<<"$metadata"
 
+# The coordinated nightly (knave-de/knave) sets what BUILDINFO records; the
+# archive name still comes from <tag>. Unset means an ordinary stable release.
+for var in KNAVE_RELEASE_VERSION KNAVE_RELEASE_TAG KNAVE_CORE; do
+    if [[ -v $var && ! ${!var} =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+        printf '%s is not a valid BUILDINFO value: %q\n' "$var" "${!var}" >&2
+        exit 2
+    fi
+done
+version=${KNAVE_RELEASE_VERSION-$version}
+knave_core=${KNAVE_CORE-$knave_core}
+release_tag=${KNAVE_RELEASE_TAG-$tag}
+
 stem="$name-${tag}-linux-x86_64"
 archive="$stem.tar.gz"
 stage="dist/$stem"
@@ -81,7 +93,7 @@ cp scripts/install-release.sh "$stage/install.sh"
 chmod 755 "$stage/install.sh"
 cp LICENSE-MIT LICENSE-APACHE README.md THIRD_PARTY_NOTICES.md "$stage/"
 printf 'name=%s\nversion=%s\ntag=%s\ncommit=%s\nknave_core=%s\nknave_ui=%s\ntarget=x86_64-unknown-linux-gnu\ndistro=any\ndistro_version=any\n' \
-    "$name" "$version" "$tag" "$commit" "$knave_core" "$knave_ui" >"$stage/BUILDINFO"
+    "$name" "$version" "$release_tag" "$commit" "$knave_core" "$knave_ui" >"$stage/BUILDINFO"
 
 # Fixed ordering, ownership and mtime so the same commit packs identically.
 tar --sort=name --owner=0 --group=0 --numeric-owner \
