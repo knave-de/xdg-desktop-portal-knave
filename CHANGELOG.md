@@ -12,6 +12,9 @@ record the inherited upstream project's release history.
 
 ### Changed
 
+- Consume the Knave workspace crates from the immutable `v0.0.1` Git tag
+  instead of a pinned commit; `scripts/check-knave-pins.py` now enforces one
+  release tag.
 - Rename the backend package, executable, portal ID, and D-Bus service to the
   Knave identity.
 - Prefer `XDP_KNAVE_*` settings while accepting former `XDP_GENERIC_*` names;
