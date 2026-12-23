@@ -72,11 +72,102 @@ impl GlobalShortcutsInterface {
             std::mem::take(&mut state.sessions)
         };
         for (session_handle, session) in sessions {
-            for shortcut in session.shortcuts {
-                if shortcut.trigger.is_some() {
-                    Self::unregister(session.app_id.clone(), session_handle.clone(), shortcut.id)
-                        .await;
-                }
+            Self::unregister_session_shortcuts(&session.app_id, &session_handle, session.shortcuts)
+                .await;
+        }
+    }
+
+    /// Release all sessions owned by a disconnected D-Bus client.
+    pub async fn close_owner_sessions(&self, owner: &str, connection: &zbus::Connection) {
+        let removed = self.take_owner_sessions(owner).await;
+        for (session_handle, session) in removed {
+            tracing::debug!(
+                owner = %owner,
+                app_id = %session.app_id,
+                session = %session_handle,
+                shortcuts = session.shortcuts.len(),
+                "Releasing global shortcuts for disconnected D-Bus client"
+            );
+            Self::unregister_session_shortcuts(&session.app_id, &session_handle, session.shortcuts)
+                .await;
+            if let Ok(session_path) = ObjectPath::try_from(session_handle.as_str()) {
+                let _ = connection
+                    .object_server()
+                    .remove::<GlobalShortcutSessionInterface, _>(&session_path)
+                    .await;
+            }
+        }
+    }
+
+    async fn take_owner_sessions(&self, owner: &str) -> Vec<(String, ShortcutSession)> {
+        let mut state = self.state.lock().await;
+        let handles: Vec<String> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.owner == owner)
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| {
+                state
+                    .sessions
+                    .remove(&handle)
+                    .map(|session| (handle, session))
+            })
+            .collect()
+    }
+
+    /// Watch `NameOwnerChanged` so frontend restarts or client exits release shortcuts.
+    pub async fn monitor_disconnects(self, connection: zbus::Connection) {
+        use futures::StreamExt;
+
+        let dbus_proxy = match zbus::fdo::DBusProxy::new(&connection).await {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "Failed to create D-Bus proxy for global shortcut disconnect monitoring"
+                );
+                return;
+            }
+        };
+        let mut name_owner_changed = match dbus_proxy.receive_name_owner_changed().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "Failed to subscribe to NameOwnerChanged for global shortcuts"
+                );
+                return;
+            }
+        };
+
+        loop {
+            let signal = tokio::select! {
+                () = connection.closed() => break,
+                signal = name_owner_changed.next() => signal,
+            };
+            let Some(signal) = signal else {
+                break;
+            };
+            if let Ok(args) = signal.args()
+                && args.new_owner.is_none()
+            {
+                self.close_owner_sessions(args.name.as_str(), &connection)
+                    .await;
+            }
+        }
+    }
+
+    async fn unregister_session_shortcuts(
+        app_id: &str,
+        session_handle: &str,
+        shortcuts: Vec<Shortcut>,
+    ) {
+        for shortcut in shortcuts {
+            if shortcut.trigger.is_some() {
+                Self::unregister(app_id.to_owned(), session_handle.to_owned(), shortcut.id).await;
             }
         }
     }
@@ -404,8 +495,19 @@ impl GlobalShortcutsInterface {
                 trigger,
             });
         }
-        if let Some(session) = self.state.lock().await.sessions.get_mut(&session_key) {
-            session.shortcuts.clone_from(&requested);
+        let still_owned = {
+            let mut state = self.state.lock().await;
+            match state.sessions.get_mut(&session_key) {
+                Some(session) if session.owner == owner => {
+                    session.shortcuts.clone_from(&requested);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !still_owned {
+            Self::unregister_session_shortcuts(&app_id, &session_key, requested).await;
+            return Ok((Response::Other.to_u32(), empty_results()));
         }
         Ok((
             Response::Success.to_u32(),
@@ -608,14 +710,12 @@ impl GlobalShortcutSessionInterface {
             }
         };
         if let Some(session) = session {
-            for shortcut in session.shortcuts {
-                GlobalShortcutsInterface::unregister(
-                    session.app_id.clone(),
-                    self.session_handle.clone(),
-                    shortcut.id,
-                )
-                .await;
-            }
+            GlobalShortcutsInterface::unregister_session_shortcuts(
+                &session.app_id,
+                &self.session_handle,
+                session.shortcuts,
+            )
+            .await;
         }
         let _ = Self::closed(&emitter).await;
         if let Ok(session_path) = ObjectPath::try_from(self.session_handle.as_str()) {
@@ -634,5 +734,60 @@ impl GlobalShortcutSessionInterface {
     )]
     async fn version(&self) -> u32 {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(
+        app_id: &str,
+        owner: &str,
+        shortcut_id: &str,
+        trigger: Option<&str>,
+    ) -> ShortcutSession {
+        ShortcutSession {
+            app_id: app_id.to_owned(),
+            owner: owner.to_owned(),
+            bound: true,
+            shortcuts: vec![Shortcut {
+                id: shortcut_id.to_owned(),
+                description: "test".to_owned(),
+                trigger: trigger.map(str::to_owned),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn take_owner_sessions_removes_only_matching_owner() {
+        let iface = GlobalShortcutsInterface::new();
+        {
+            let mut state = iface.state.lock().await;
+            state.sessions.insert(
+                "/org/freedesktop/portal/desktop/session/one".into(),
+                session("app.one", ":1.10", "dictate", Some("F10")),
+            );
+            state.sessions.insert(
+                "/org/freedesktop/portal/desktop/session/two".into(),
+                session("app.two", ":1.10", "capture", Some("F9")),
+            );
+            state.sessions.insert(
+                "/org/freedesktop/portal/desktop/session/other".into(),
+                session("app.other", ":1.20", "toggle", Some("F8")),
+            );
+        }
+
+        let removed = iface.take_owner_sessions(":1.10").await;
+        assert_eq!(removed.len(), 2);
+        assert!(removed.iter().all(|(_, session)| session.owner == ":1.10"));
+
+        let remaining = iface.state.lock().await;
+        assert_eq!(remaining.sessions.len(), 1);
+        assert!(
+            remaining
+                .sessions
+                .contains_key("/org/freedesktop/portal/desktop/session/other")
+        );
     }
 }
