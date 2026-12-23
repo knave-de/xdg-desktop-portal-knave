@@ -91,11 +91,62 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           pkg_name="${{ steps.validate.outputs.pkg_name }}"
           version="${{ steps.validate.outputs.version }}"
           archive="${pkg_name}-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          python3 - <<'PY' > commit-history.md
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ["REPO"]
+          repo_name = repo.split("/", 1)[1]
+          current_tag = os.environ["TAG"]
+          match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", current_tag)
+          current_key = tuple(int(p) for p in match.groups()) if match else None
+          tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+          previous = None
+          if current_key is not None:
+              candidates = []
+              for tag in tags:
+                  m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+                  if not m:
+                      continue
+                  key = tuple(int(p) for p in m.groups())
+                  if key < current_key:
+                      candidates.append((key, tag))
+              if candidates:
+                  previous = max(candidates)[1]
+
+          rev_range = f"{previous}..{current_tag}" if previous else current_tag
+          log = subprocess.check_output(
+              ["git", "log", "--format=%h%x09%s", rev_range], text=True
+          ).splitlines()
+          lines = ["## Commit history", "", f"### {repo_name}"]
+          if previous:
+              compare_url = f"https://github.com/{repo}/compare/{previous}...{current_tag}"
+              noun = "commit" if len(log) == 1 else "commits"
+              lines.append(
+                  f"`{previous}...{current_tag}` ({len(log)} {noun}) — [compare]({compare_url})"
+              )
+          else:
+              noun = "commit" if len(log) == 1 else "commits"
+              lines.append(f"Initial stable release ({len(log)} {noun})")
+          limit = 250
+          if log:
+              lines.append("")
+              for entry in log[:limit]:
+                  sha, _, subject = entry.partition("\t")
+                  lines.append(f"- `{sha}` {subject}")
+          if len(log) > limit:
+              suffix = f" — see [compare]({compare_url})" if previous else ""
+              lines.append(f"- …and {len(log) - limit} more commit(s){suffix}")
+          print("\n".join(lines) + "\n")
+          PY
           if [ -f CHANGELOG.md ] && python3 - "$version" <<'PY'
           import pathlib
           import re
@@ -114,6 +165,8 @@ jobs:
           pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
           PY
           then
+            printf '\n' >> release-notes.md
+            cat commit-history.md >> release-notes.md
             gh release create "${GITHUB_REF_NAME}" \
               --title "${pkg_name} ${GITHUB_REF_NAME}" \
               --notes-file release-notes.md \
@@ -123,6 +176,7 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" \
               --title "${pkg_name} ${GITHUB_REF_NAME}" \
               --generate-notes \
+              --notes-file commit-history.md \
               "$archive" \
               SHA256SUMS.txt
           fi
