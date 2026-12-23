@@ -1134,6 +1134,7 @@ pub struct PortalService {
     shortcuts: GlobalShortcutsInterface,
     background: tokio::task::JoinHandle<()>,
     events: tokio::task::JoinHandle<()>,
+    disconnects: tokio::task::JoinHandle<()>,
     settings: tokio::task::JoinHandle<()>,
 }
 
@@ -1156,12 +1157,14 @@ impl PortalService {
         let events = tokio::spawn(PortalBackend::monitor_global_shortcut_activations(
             connection.clone(),
         ));
+        let disconnects = tokio::spawn(shortcuts.clone().monitor_disconnects(connection.clone()));
         let settings = tokio::spawn(PortalBackend::monitor_settings_changes(connection.clone()));
         Ok(Self {
             connection,
             shortcuts,
             background,
             events,
+            disconnects,
             settings,
         })
     }
@@ -1211,7 +1214,9 @@ impl PortalService {
     }
 
     /// Release registrations and interrupt idle desktop readers.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
+        self.disconnects.abort();
+        let _ = (&mut self.disconnects).await;
         self.shortcuts.clear().await;
         self.settings.abort();
         let _ = self.connection.close().await;
