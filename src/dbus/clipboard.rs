@@ -65,7 +65,7 @@ pub enum ClipboardSignal {
 /// Pending clipboard write data, keyed by serial.
 ///
 /// Retained for public API compatibility. Internal transfer tracking uses
-/// [`PendingTransfers`] so each transfer is scoped to its owning session and
+/// `PendingTransfers` so each transfer is scoped to its owning session and
 /// joined before `complete_transfer`.
 pub type PendingWrites = Arc<std::sync::Mutex<HashMap<u32, PendingWriteEntry>>>;
 
