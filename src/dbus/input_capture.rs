@@ -337,6 +337,53 @@ impl InputCaptureInterface {
         results
     }
 
+    /// Ask the user to approve an `InputCapture` request, returning `None` to allow
+    /// or `Some(response)` to abort with that portal response code.
+    async fn request_input_consent(
+        handle: &ObjectPath<'_>,
+        session_handle: &ObjectPath<'_>,
+        app_id: &str,
+        capabilities: DeviceTypes,
+        clipboard: bool,
+        persist_mode: PersistMode,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<Response> {
+        let consent = crate::picker::confirm_input_permission(
+            InputPermissionRequest {
+                request_id: handle.to_string(),
+                app_id: app_id.to_string(),
+                kind: InputPermissionKind::InputCapture,
+                keyboard: capabilities.keyboard,
+                pointer: capabilities.pointer,
+                touchscreen: capabilities.touchscreen,
+                clipboard,
+                screen_share: false,
+                persistent: persist_mode == PersistMode::Persistent,
+            },
+            cancelled,
+        )
+        .await;
+        match consent {
+            Ok(InputPermissionChoice::Allow) => None,
+            Ok(InputPermissionChoice::Deny) => {
+                tracing::info!(
+                    session_id = %session_handle,
+                    app_id = %app_id,
+                    "InputCapture request denied by user"
+                );
+                Some(Response::Cancelled)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_handle,
+                    error = %error,
+                    "InputCapture consent prompt failed"
+                );
+                Some(Response::Other)
+            }
+        }
+    }
+
     /// Parse and validate submitted barriers, partitioning into accepted/failed.
     ///
     /// If `submitted_zone_set` doesn't match the currently-known zone set,
@@ -449,41 +496,19 @@ impl InputCaptureInterface {
             return Ok((Response::Other.to_u32(), empty_results()));
         }
 
-        let consent = crate::picker::confirm_input_permission(
-            InputPermissionRequest {
-                request_id: handle.to_string(),
-                app_id: app_id.to_string(),
-                kind: InputPermissionKind::InputCapture,
-                keyboard: capabilities.keyboard,
-                pointer: capabilities.pointer,
-                touchscreen: capabilities.touchscreen,
-                clipboard: false,
-                screen_share: false,
-                persistent: persist_mode == PersistMode::Persistent,
-            },
+        if let Some(response) = Self::request_input_consent(
+            &handle,
+            &session_handle,
+            app_id,
+            capabilities,
+            false,
+            persist_mode,
             cancelled,
         )
-        .await;
-        match consent {
-            Ok(InputPermissionChoice::Allow) => {}
-            Ok(InputPermissionChoice::Deny) => {
-                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
-                tracing::info!(
-                    session_id = %session_handle,
-                    app_id = %app_id,
-                    "InputCapture.CreateSession denied by user"
-                );
-                return Ok((Response::Cancelled.to_u32(), empty_results()));
-            }
-            Err(error) => {
-                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
-                tracing::warn!(
-                    session_id = %session_handle,
-                    error = %error,
-                    "InputCapture consent prompt failed"
-                );
-                return Ok((Response::Other.to_u32(), empty_results()));
-            }
+        .await
+        {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Ok((response.to_u32(), empty_results()));
         }
 
         let mut manager = self.session_manager.lock().await;
@@ -630,41 +655,19 @@ impl InputCaptureInterface {
             (session.clipboard_enabled, session.persist_mode)
         };
 
-        let consent = crate::picker::confirm_input_permission(
-            InputPermissionRequest {
-                request_id: handle.to_string(),
-                app_id: app_id.to_string(),
-                kind: InputPermissionKind::InputCapture,
-                keyboard: requested.keyboard,
-                pointer: requested.pointer,
-                touchscreen: requested.touchscreen,
-                clipboard: clipboard_enabled,
-                screen_share: false,
-                persistent: persist_mode == PersistMode::Persistent,
-            },
+        if let Some(response) = Self::request_input_consent(
+            &handle,
+            &session_handle,
+            app_id,
+            requested,
+            clipboard_enabled,
+            persist_mode,
             cancelled,
         )
-        .await;
-        match consent {
-            Ok(InputPermissionChoice::Allow) => {}
-            Ok(InputPermissionChoice::Deny) => {
-                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
-                tracing::info!(
-                    session_id = %session_handle,
-                    app_id = %app_id,
-                    "InputCapture.Start denied by user"
-                );
-                return Ok((Response::Cancelled.to_u32(), empty_results()));
-            }
-            Err(error) => {
-                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
-                tracing::warn!(
-                    session_id = %session_handle,
-                    error = %error,
-                    "InputCapture consent prompt failed"
-                );
-                return Ok((Response::Other.to_u32(), empty_results()));
-            }
+        .await
+        {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Ok((response.to_u32(), empty_results()));
         }
 
         let mut manager = self.session_manager.lock().await;

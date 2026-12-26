@@ -93,6 +93,95 @@ impl RemoteDesktopInterface {
         }
     }
 
+    /// Ask the user to approve a `RemoteDesktop` session start, returning `None`
+    /// to allow or `Some(response)` to abort with that portal response code.
+    async fn request_consent(
+        session_handle: &ObjectPath<'_>,
+        request: InputPermissionRequest,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<Response> {
+        let app_id = request.app_id.clone();
+        match crate::picker::confirm_input_permission(request, cancelled).await {
+            Ok(InputPermissionChoice::Allow) => None,
+            Ok(InputPermissionChoice::Deny) => {
+                tracing::info!(
+                    session_id = %session_handle,
+                    app_id = %app_id,
+                    "RemoteDesktop session denied by user"
+                );
+                Some(Response::Cancelled)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_handle,
+                    error = %error,
+                    "RemoteDesktop consent prompt failed"
+                );
+                Some(Response::Other)
+            }
+        }
+    }
+
+    /// Build the `Start` response dictionary for a `RemoteDesktop` session.
+    fn build_start_results(
+        device_bits: u32,
+        streams: &[StreamInfo],
+        clipboard_enabled: bool,
+        persist_mode: PersistMode,
+        sources: &[crate::types::SourceInfo],
+    ) -> HashMap<String, OwnedValue> {
+        let mut results = HashMap::new();
+        results.insert("devices".to_string(), OwnedValue::from(device_bits));
+
+        if !streams.is_empty() {
+            for (key, value) in Self::build_stream_results(streams) {
+                results.insert(key, value);
+            }
+        }
+
+        if clipboard_enabled {
+            results.insert("clipboard_enabled".to_string(), OwnedValue::from(true));
+        }
+
+        if persist_mode != PersistMode::None && !sources.is_empty() {
+            let output_names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
+            let rd_tuple =
+                Value::from((crate::RESTORE_DATA_VENDOR, 1u32, Value::from(output_names)));
+            if let Ok(rd_owned) = OwnedValue::try_from(rd_tuple) {
+                results.insert("restore_data".to_string(), rd_owned);
+            }
+            results.insert(
+                "persist_mode".to_string(),
+                OwnedValue::from(persist_mode.to_dbus()),
+            );
+        }
+
+        results
+    }
+
+    /// Register stream-to-output geometry mappings for absolute pointer positioning.
+    async fn register_stream_mappings(&self, streams: &[StreamInfo]) {
+        if streams.is_empty() {
+            return;
+        }
+        let mappings = streams
+            .iter()
+            .map(|s| crate::types::StreamOutputMapping {
+                stream_node_id: s.node_id,
+                x: s.position.0,
+                y: s.position.1,
+                width: s.size.0,
+                height: s.size.1,
+                mapping_id: s.mapping_id.clone(),
+                scale: s.scale,
+            })
+            .collect();
+        self.input_backend
+            .lock()
+            .await
+            .set_stream_mappings(mappings);
+    }
+
     /// Verify that a `Notify*` caller owns an actively started session.
     fn validate_notify_session(
         manager: &SessionManager,
@@ -370,42 +459,22 @@ impl RemoteDesktopInterface {
             )
         };
 
-        let consent = crate::picker::confirm_input_permission(
-            InputPermissionRequest {
-                request_id: handle.to_string(),
-                app_id: app_id.to_string(),
-                kind: InputPermissionKind::RemoteDesktop,
-                keyboard: device_types.keyboard,
-                pointer: device_types.pointer,
-                touchscreen: device_types.touchscreen,
-                clipboard: clipboard_enabled,
-                screen_share: sources_selected && !sources.is_empty(),
-                persistent: persist_mode == PersistMode::Persistent,
-            },
-            cancelled,
-        )
-        .await;
-
-        match consent {
-            Ok(InputPermissionChoice::Allow) => {}
-            Ok(InputPermissionChoice::Deny) => {
-                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
-                tracing::info!(
-                    session_id = %session_handle,
-                    app_id = %app_id,
-                    "RemoteDesktop session denied by user"
-                );
-                return Ok((Response::Cancelled.to_u32(), empty_results()));
-            }
-            Err(error) => {
-                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
-                tracing::warn!(
-                    session_id = %session_handle,
-                    error = %error,
-                    "RemoteDesktop consent prompt failed"
-                );
-                return Ok((Response::Other.to_u32(), empty_results()));
-            }
+        let consent_request = InputPermissionRequest {
+            request_id: handle.to_string(),
+            app_id: app_id.to_string(),
+            kind: InputPermissionKind::RemoteDesktop,
+            keyboard: device_types.keyboard,
+            pointer: device_types.pointer,
+            touchscreen: device_types.touchscreen,
+            clipboard: clipboard_enabled,
+            screen_share: sources_selected && !sources.is_empty(),
+            persistent: persist_mode == PersistMode::Persistent,
+        };
+        if let Some(response) =
+            Self::request_consent(&session_handle, consent_request, cancelled).await
+        {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Ok((response.to_u32(), empty_results()));
         }
 
         // If sources were selected (combined RemoteDesktop+ScreenCast session),
@@ -428,55 +497,15 @@ impl RemoteDesktopInterface {
             session.start(streams.clone())?;
         }
 
-        // If we created capture streams, set up stream-to-output mappings
-        // for multi-monitor absolute pointer positioning.
-        if !streams.is_empty() {
-            let mappings: Vec<crate::types::StreamOutputMapping> = streams
-                .iter()
-                .map(|s| crate::types::StreamOutputMapping {
-                    stream_node_id: s.node_id,
-                    x: s.position.0,
-                    y: s.position.1,
-                    width: s.size.0,
-                    height: s.size.1,
-                    mapping_id: s.mapping_id.clone(),
-                    scale: s.scale,
-                })
-                .collect();
+        self.register_stream_mappings(&streams).await;
 
-            let mut backend = self.input_backend.lock().await;
-            backend.set_stream_mappings(mappings);
-        }
-
-        let mut results = HashMap::new();
-        results.insert("devices".to_string(), OwnedValue::from(device_bits));
-
-        // Include streams in response for combined RemoteDesktop+ScreenCast sessions
-        if !streams.is_empty() {
-            let stream_results = Self::build_stream_results(&streams);
-            for (key, value) in stream_results {
-                results.insert(key, value);
-            }
-        }
-
-        // Include clipboard state
-        if clipboard_enabled {
-            results.insert("clipboard_enabled".to_string(), OwnedValue::from(true));
-        }
-
-        // Include restore_data if persist_mode is set
-        if persist_mode != PersistMode::None && !sources.is_empty() {
-            let output_names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
-            let names_value = Value::from(output_names);
-            let rd_tuple = Value::from((crate::RESTORE_DATA_VENDOR, 1u32, names_value));
-            if let Ok(rd_owned) = OwnedValue::try_from(rd_tuple) {
-                results.insert("restore_data".to_string(), rd_owned);
-            }
-            results.insert(
-                "persist_mode".to_string(),
-                OwnedValue::from(persist_mode.to_dbus()),
-            );
-        }
+        let results = Self::build_start_results(
+            device_bits,
+            &streams,
+            clipboard_enabled,
+            persist_mode,
+            &sources,
+        );
 
         tracing::info!(
             session_id = %session_handle,
@@ -1021,7 +1050,8 @@ impl RemoteDesktopInterface {
     /// Returns `zbus::fdo::Error` if the session is not found or touchscreen is not enabled.
     #[expect(
         clippy::cast_possible_wrap,
-        reason = "D-Bus sends slot as u32 but touch id is i32; slot values are small"
+        clippy::too_many_arguments,
+        reason = "D-Bus sends slot as u32 (touch id is i32) and the method signature requires all parameters"
     )]
     #[zbus(name = "NotifyTouchDown")]
     async fn notify_touch_down(
@@ -1084,7 +1114,8 @@ impl RemoteDesktopInterface {
     /// Returns `zbus::fdo::Error` if the session is not found or touchscreen is not enabled.
     #[expect(
         clippy::cast_possible_wrap,
-        reason = "D-Bus sends slot as u32 but touch id is i32; slot values are small"
+        clippy::too_many_arguments,
+        reason = "D-Bus sends slot as u32 (touch id is i32) and the method signature requires all parameters"
     )]
     #[zbus(name = "NotifyTouchMotion")]
     async fn notify_touch_motion(
