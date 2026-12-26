@@ -35,7 +35,7 @@ version.
 | `Settings` | v2 | Knave appearance and active theme | Environment / GTK_THEME |
 | `Screenshot` | v2 | Interactive monitor capture to PNG | -- |
 | `GlobalShortcuts` | v2 | Villain desktop shortcut registry | -- |
-| `Background` | v2 | Shell consent dialog and compositor window state | Autostart is unavailable |
+| `Background` | v2 | Shell consent dialog, compositor window state, and XDG autostart files | -- |
 | `Clipboard` | v1 | ext-data-control-v1 | wlr-data-control-v1 |
 
 Applications register through the standard XDG GlobalShortcuts portal. Knave
@@ -50,8 +50,11 @@ allow-once choices. `GetAppState` reports allowed apps without open windows as
 background, apps with windows as running, and focused apps as active. State for
 apps with no windows is known only after an allow decision in the current portal
 backend process; without a process-liveness source, such entries remain cached
-until denied or the backend restarts. The deprecated `EnableAutostart` method
-returns false.
+until denied or the backend restarts. `EnableAutostart` persists enabled
+requests to `$XDG_CONFIG_HOME/autostart/<app_id>.desktop` (falling back to
+`~/.config/autostart`) and removes the file when disabled. It validates
+`app_id`, `commandline`, and `flags` (supporting D-Bus activation flag `1`)
+before writing atomically.
 
 The shipped descriptor advertises these six interfaces (plus `Email`).
 RemoteDesktop, InputCapture, cursor metadata and native color picking
