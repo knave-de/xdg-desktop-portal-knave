@@ -127,14 +127,8 @@ impl ScreenshotInterface {
         result
     }
 
-    /// Pick a color from the screen.
-    ///
-    /// Returns NotSupported until a native pixel-selection UI is implemented.
+    /// Pick a color from the screen using the native Shell crosshair/loupe overlay.
     #[zbus(name = "PickColor")]
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "zbus interface requires async"
-    )]
     async fn pick_color(
         &self,
         handle: ObjectPath<'_>,
@@ -143,11 +137,67 @@ impl ScreenshotInterface {
         options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
-        let _ = (handle, app_id, parent_window, options, server);
-        // A center-pixel fallback does not implement user-selected color picking.
-        Err(zbus::fdo::Error::NotSupported(
-            "Native color picking is not implemented".into(),
-        ))
+        let _ = (parent_window, options);
+        tracing::debug!(app_id = app_id, "Screenshot.PickColor called");
+
+        let (request, mut cancelled) = super::RequestInterface::cancellable();
+        server.at(&handle, request).await?;
+        let result = async {
+            let sources = self
+                .capture_backend
+                .lock()
+                .await
+                .get_sources(&[SourceType::Monitor])
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            let Some(output) = sources
+                .iter()
+                .find(|s| s.target == crate::types::CaptureTarget::Monitor)
+            else {
+                return Err(zbus::fdo::Error::Failed(
+                    "No monitor available for color picking".into(),
+                ));
+            };
+
+            let (reply_tx, reply_rx) =
+                tokio::sync::oneshot::channel::<std::result::Result<ScreenshotData, String>>();
+            self.capture_tx
+                .send(CaptureCommand::CaptureScreenshot {
+                    target: crate::types::CaptureTarget::Monitor,
+                    output_global_name: output.id,
+                    reply: reply_tx,
+                })
+                .map_err(|e| {
+                    zbus::fdo::Error::Failed(format!("Failed to send capture command: {e}"))
+                })?;
+
+            let frame = tokio::select! {
+                result = tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx) => {
+                    result.map_err(|_| zbus::fdo::Error::Failed("color pick capture timed out".into()))?
+                }
+                _ = cancelled.changed() => return Ok((Response::Cancelled.to_u32(), empty_results())),
+            }
+            .map_err(|_| zbus::fdo::Error::Failed("Color pick capture channel closed".into()))?
+            .map_err(|e| zbus::fdo::Error::Failed(format!("Color pick capture failed: {e}")))?;
+
+            match crate::picker::pick_color(app_id, handle.as_str(), &frame, &mut cancelled).await {
+                Ok(Some([r, g, b])) => {
+                    tracing::info!(r, g, b, "Color picked");
+                    let mut results = HashMap::new();
+                    if let Ok(val) = OwnedValue::try_from(Value::from((r, g, b))) {
+                        results.insert("color".to_string(), val);
+                    }
+                    Ok((Response::Success.to_u32(), results))
+                }
+                Ok(None) => Ok((Response::Cancelled.to_u32(), empty_results())),
+                Err(error) => {
+                    tracing::warn!(%error, "color picker failed");
+                    Ok((Response::Other.to_u32(), empty_results()))
+                }
+            }
+        }
+        .await;
+        let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+        result
     }
 
     // === Properties ===
