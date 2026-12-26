@@ -31,13 +31,14 @@ use crate::{
         capture::CaptureBackend,
         input::{InputBackend, InputProtocol},
     },
-    session::{PersistMode, SessionManager},
+    session::{PersistMode, SessionManager, SessionState},
     types::{
-        ButtonState, CursorMode, DeviceTypes, InputEvent, KeyState, KeyboardEvent, PointerEvent,
-        ScrollAxis, StreamInfo, TouchEvent,
+        ButtonState, DeviceTypes, InputEvent, KeyState, KeyboardEvent, PointerEvent, ScrollAxis,
+        StreamInfo, TouchEvent,
     },
     wayland::AvailableProtocols,
 };
+use knave_portal_api::{InputPermissionChoice, InputPermissionKind, InputPermissionRequest};
 
 /// `RemoteDesktop` portal interface implementation.
 pub struct RemoteDesktopInterface {
@@ -81,6 +82,129 @@ impl RemoteDesktopInterface {
     /// Extract device types from options.
     fn get_device_types(options: &HashMap<String, OwnedValue>) -> DeviceTypes {
         get_option_u32(options, "types").map_or_else(DeviceTypes::all, DeviceTypes::from_bits)
+    }
+
+    /// Intersect requested device types with capabilities supported by this backend.
+    fn clamp_device_types(requested: DeviceTypes, available: &AvailableProtocols) -> DeviceTypes {
+        DeviceTypes {
+            pointer: requested.pointer && available.wlr_virtual_pointer,
+            keyboard: requested.keyboard && available.zwp_virtual_keyboard,
+            touchscreen: false,
+        }
+    }
+
+    /// Ask the user to approve a `RemoteDesktop` session start, returning `None`
+    /// to allow or `Some(response)` to abort with that portal response code.
+    async fn request_consent(
+        session_handle: &ObjectPath<'_>,
+        request: InputPermissionRequest,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<Response> {
+        let app_id = request.app_id.clone();
+        match crate::picker::confirm_input_permission(request, cancelled).await {
+            Ok(InputPermissionChoice::Allow) => None,
+            Ok(InputPermissionChoice::Deny) => {
+                tracing::info!(
+                    session_id = %session_handle,
+                    app_id = %app_id,
+                    "RemoteDesktop session denied by user"
+                );
+                Some(Response::Cancelled)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_handle,
+                    error = %error,
+                    "RemoteDesktop consent prompt failed"
+                );
+                Some(Response::Other)
+            }
+        }
+    }
+
+    /// Build the `Start` response dictionary for a `RemoteDesktop` session.
+    fn build_start_results(
+        device_bits: u32,
+        streams: &[StreamInfo],
+        clipboard_enabled: bool,
+        persist_mode: PersistMode,
+        sources: &[crate::types::SourceInfo],
+    ) -> HashMap<String, OwnedValue> {
+        let mut results = HashMap::new();
+        results.insert("devices".to_string(), OwnedValue::from(device_bits));
+
+        if !streams.is_empty() {
+            for (key, value) in Self::build_stream_results(streams) {
+                results.insert(key, value);
+            }
+        }
+
+        if clipboard_enabled {
+            results.insert("clipboard_enabled".to_string(), OwnedValue::from(true));
+        }
+
+        if persist_mode != PersistMode::None && !sources.is_empty() {
+            let output_names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
+            let rd_tuple =
+                Value::from((crate::RESTORE_DATA_VENDOR, 1u32, Value::from(output_names)));
+            if let Ok(rd_owned) = OwnedValue::try_from(rd_tuple) {
+                results.insert("restore_data".to_string(), rd_owned);
+            }
+            results.insert(
+                "persist_mode".to_string(),
+                OwnedValue::from(persist_mode.to_dbus()),
+            );
+        }
+
+        results
+    }
+
+    /// Register stream-to-output geometry mappings for absolute pointer positioning.
+    async fn register_stream_mappings(&self, streams: &[StreamInfo]) {
+        if streams.is_empty() {
+            return;
+        }
+        let mappings = streams
+            .iter()
+            .map(|s| crate::types::StreamOutputMapping {
+                stream_node_id: s.node_id,
+                x: s.position.0,
+                y: s.position.1,
+                width: s.size.0,
+                height: s.size.1,
+                mapping_id: s.mapping_id.clone(),
+                scale: s.scale,
+            })
+            .collect();
+        self.input_backend
+            .lock()
+            .await
+            .set_stream_mappings(mappings);
+    }
+
+    /// Verify that a `Notify*` caller owns an actively started session.
+    fn validate_notify_session(
+        manager: &SessionManager,
+        session_handle: &ObjectPath<'_>,
+        sender: &str,
+    ) -> zbus::fdo::Result<String> {
+        let session = manager
+            .get_session(session_handle)
+            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+        if session.sender != sender {
+            return Err(PortalError::PermissionDenied(format!(
+                "Caller {sender} does not own session {session_handle}"
+            ))
+            .into());
+        }
+        if session.state != SessionState::Started {
+            return Err(PortalError::InvalidState {
+                expected: "Started".to_string(),
+                actual: session.state.to_string(),
+            }
+            .into());
+        }
+        Ok(session_handle.to_string())
     }
 
     /// Build stream results for D-Bus response (combined `RemoteDesktop`+`ScreenCast`).
@@ -247,7 +371,15 @@ impl RemoteDesktopInterface {
         );
         let _ = server.at(&handle, request_iface).await;
 
-        let device_types = Self::get_device_types(&options);
+        let device_types =
+            Self::clamp_device_types(Self::get_device_types(&options), &self.available_protocols);
+        if device_types.to_bits() == 0 {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Err(PortalError::PermissionDenied(
+                "No requested input device types are supported".to_string(),
+            )
+            .into());
+        }
 
         let mut manager = self.session_manager.lock().await;
         manager.validate_session(&session_handle, app_id, &sender)?;
@@ -299,87 +431,81 @@ impl RemoteDesktopInterface {
         );
 
         // Register Request object at handle path for cancellation support
-        let request_iface = super::RequestInterface::for_session(
-            Arc::clone(&self.session_manager),
-            session_handle.to_string(),
-        );
+        let (request_iface, cancelled) = super::RequestInterface::cancellable();
         let _ = server.at(&handle, request_iface).await;
 
-        let mut manager = self.session_manager.lock().await;
-        manager.validate_session(&session_handle, app_id, &sender)?;
+        let (
+            device_types,
+            device_bits,
+            sources_selected,
+            clipboard_enabled,
+            sources,
+            cursor_mode,
+            persist_mode,
+        ) = {
+            let manager = self.session_manager.lock().await;
+            manager.validate_session(&session_handle, app_id, &sender)?;
+            let session = manager
+                .get_session(&session_handle)
+                .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+            (
+                session.device_types,
+                session.device_types.to_bits(),
+                session.sources_selected,
+                session.clipboard_enabled,
+                session.sources.clone(),
+                session.cursor_mode,
+                session.persist_mode,
+            )
+        };
 
-        let session = manager
-            .get_session_mut(&session_handle)
-            .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
-
-        let device_bits = session.device_types.to_bits();
-        let sources_selected = session.sources_selected;
-        let clipboard_enabled = session.clipboard_enabled;
-        let sources = session.sources.clone();
-        let persist_mode = session.persist_mode;
+        let consent_request = InputPermissionRequest {
+            request_id: handle.to_string(),
+            app_id: app_id.to_string(),
+            kind: InputPermissionKind::RemoteDesktop,
+            keyboard: device_types.keyboard,
+            pointer: device_types.pointer,
+            touchscreen: device_types.touchscreen,
+            clipboard: clipboard_enabled,
+            screen_share: sources_selected && !sources.is_empty(),
+            persistent: persist_mode == PersistMode::Persistent,
+        };
+        if let Some(response) =
+            Self::request_consent(&session_handle, consent_request, cancelled).await
+        {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Ok((response.to_u32(), empty_results()));
+        }
 
         // If sources were selected (combined RemoteDesktop+ScreenCast session),
         // create capture streams before starting the session.
         let streams = if sources_selected && !sources.is_empty() {
             let mut backend = self.capture_backend.lock().await;
             backend
-                .create_capture_session(&sources, CursorMode::default())
+                .create_capture_session(&sources, cursor_mode)
                 .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
         } else {
             vec![]
         };
 
-        session.start(streams.clone())?;
-
-        // If we created capture streams, set up stream-to-output mappings
-        // for multi-monitor absolute pointer positioning.
-        if !streams.is_empty() {
-            let mappings: Vec<crate::types::StreamOutputMapping> = streams
-                .iter()
-                .map(|s| crate::types::StreamOutputMapping {
-                    stream_node_id: s.node_id,
-                    x: s.position.0,
-                    y: s.position.1,
-                    width: s.size.0,
-                    height: s.size.1,
-                    mapping_id: s.mapping_id.clone(),
-                    scale: s.scale,
-                })
-                .collect();
-
-            let mut backend = self.input_backend.lock().await;
-            backend.set_stream_mappings(mappings);
+        {
+            let mut manager = self.session_manager.lock().await;
+            manager.validate_session(&session_handle, app_id, &sender)?;
+            let session = manager
+                .get_session_mut(&session_handle)
+                .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+            session.start(streams.clone())?;
         }
 
-        let mut results = HashMap::new();
-        results.insert("devices".to_string(), OwnedValue::from(device_bits));
+        self.register_stream_mappings(&streams).await;
 
-        // Include streams in response for combined RemoteDesktop+ScreenCast sessions
-        if !streams.is_empty() {
-            let stream_results = Self::build_stream_results(&streams);
-            for (key, value) in stream_results {
-                results.insert(key, value);
-            }
-        }
-
-        // Include clipboard state
-        if clipboard_enabled {
-            results.insert("clipboard_enabled".to_string(), OwnedValue::from(true));
-        }
-
-        // Include restore_data if persist_mode is set
-        if persist_mode != PersistMode::None && !sources.is_empty() {
-            let output_names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
-            let names_value = Value::from(output_names);
-            let rd_tuple = Value::from((crate::RESTORE_DATA_VENDOR, 1u32, names_value));
-            if let Ok(rd_owned) = OwnedValue::try_from(rd_tuple) {
-                results.insert("restore_data".to_string(), rd_owned);
-            }
-            results.insert(
-                "persist_mode".to_string(),
-                OwnedValue::from(persist_mode.to_dbus()),
-            );
-        }
+        let results = Self::build_start_results(
+            device_bits,
+            &streams,
+            clipboard_enabled,
+            persist_mode,
+            &sources,
+        );
 
         tracing::info!(
             session_id = %session_handle,
@@ -517,8 +643,13 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedValue>,
         dx: f64,
         dy: f64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             dx = dx,
@@ -527,6 +658,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -535,10 +667,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Pointer not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
         backend.inject_event(
             &session_id,
             InputEvent::Pointer(PointerEvent::Motion {
@@ -564,8 +697,13 @@ impl RemoteDesktopInterface {
         stream: u32,
         x: f64,
         y: f64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             stream = stream,
@@ -575,6 +713,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -583,10 +722,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Pointer not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
         backend.inject_event(
             &session_id,
             InputEvent::Pointer(PointerEvent::MotionAbsolute {
@@ -621,8 +761,13 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedValue>,
         button: i32,
         state: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             button = button,
@@ -631,6 +776,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -639,10 +785,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Pointer not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
         backend.inject_event(
             &session_id,
             InputEvent::Pointer(PointerEvent::Button {
@@ -667,7 +814,12 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedValue>,
         dx: f64,
         dy: f64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         let finish = get_option_bool(&options, "finish").unwrap_or(false);
 
         tracing::trace!(
@@ -679,6 +831,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -687,10 +840,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Pointer not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
         backend.inject_event(
             &session_id,
             InputEvent::Pointer(PointerEvent::Scroll {
@@ -725,8 +879,13 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedValue>,
         axis: u32,
         steps: i32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             axis = axis,
@@ -735,6 +894,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -743,10 +903,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Pointer not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
         backend.inject_event(
             &session_id,
             InputEvent::Pointer(PointerEvent::ScrollDiscrete {
@@ -775,8 +936,13 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedValue>,
         keycode: i32,
         state: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             keycode = keycode,
@@ -785,6 +951,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -793,10 +960,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Keyboard not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
         backend.inject_event(
             &session_id,
             InputEvent::Keyboard(KeyboardEvent {
@@ -826,8 +994,13 @@ impl RemoteDesktopInterface {
         options: HashMap<String, OwnedValue>,
         keysym: i32,
         state: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             keysym = keysym,
@@ -836,6 +1009,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -844,10 +1018,11 @@ impl RemoteDesktopInterface {
             return Err(PortalError::PermissionDenied("Keyboard not enabled".to_string()).into());
         }
 
-        let session_id = session_handle.to_string();
+        let device_types = session.device_types;
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
+        backend.ensure_notify_context(&session_id, device_types)?;
 
         // Convert keysym to keycode via the backend's XKB keymap
         let keycode = backend.keysym_to_keycode(keysym as u32).ok_or_else(|| {
@@ -875,7 +1050,8 @@ impl RemoteDesktopInterface {
     /// Returns `zbus::fdo::Error` if the session is not found or touchscreen is not enabled.
     #[expect(
         clippy::cast_possible_wrap,
-        reason = "D-Bus sends slot as u32 but touch id is i32; slot values are small"
+        clippy::too_many_arguments,
+        reason = "D-Bus sends slot as u32 (touch id is i32) and the method signature requires all parameters"
     )]
     #[zbus(name = "NotifyTouchDown")]
     async fn notify_touch_down(
@@ -886,8 +1062,13 @@ impl RemoteDesktopInterface {
         slot: u32,
         x: f64,
         y: f64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             stream = stream,
@@ -898,6 +1079,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -908,7 +1090,6 @@ impl RemoteDesktopInterface {
             );
         }
 
-        let session_id = session_handle.to_string();
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
@@ -933,7 +1114,8 @@ impl RemoteDesktopInterface {
     /// Returns `zbus::fdo::Error` if the session is not found or touchscreen is not enabled.
     #[expect(
         clippy::cast_possible_wrap,
-        reason = "D-Bus sends slot as u32 but touch id is i32; slot values are small"
+        clippy::too_many_arguments,
+        reason = "D-Bus sends slot as u32 (touch id is i32) and the method signature requires all parameters"
     )]
     #[zbus(name = "NotifyTouchMotion")]
     async fn notify_touch_motion(
@@ -944,8 +1126,13 @@ impl RemoteDesktopInterface {
         slot: u32,
         x: f64,
         y: f64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             stream = stream,
@@ -956,6 +1143,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -966,7 +1154,6 @@ impl RemoteDesktopInterface {
             );
         }
 
-        let session_id = session_handle.to_string();
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
@@ -999,8 +1186,13 @@ impl RemoteDesktopInterface {
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         slot: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let _ = &options;
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
+            .to_string();
         tracing::trace!(
             session_handle = %session_handle,
             slot = slot,
@@ -1008,6 +1200,7 @@ impl RemoteDesktopInterface {
         );
 
         let manager = self.session_manager.lock().await;
+        let session_id = Self::validate_notify_session(&manager, &session_handle, &sender)?;
         let session = manager
             .get_session(&session_handle)
             .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
@@ -1018,7 +1211,6 @@ impl RemoteDesktopInterface {
             );
         }
 
-        let session_id = session_handle.to_string();
         drop(manager);
 
         let mut backend = self.input_backend.lock().await;
@@ -1083,5 +1275,57 @@ fn current_time_usec() -> u64 {
     match clock_gettime(ClockId::CLOCK_MONOTONIC) {
         Ok(ts) => ts.tv_sec() as u64 * 1_000_000 + ts.tv_nsec() as u64 / 1_000,
         Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_device_types_intersects_available_and_drops_touchscreen() {
+        let available = AvailableProtocols {
+            wlr_virtual_pointer: true,
+            zwp_virtual_keyboard: false,
+            ..Default::default()
+        };
+        let clamped = RemoteDesktopInterface::clamp_device_types(DeviceTypes::all(), &available);
+        assert!(clamped.pointer);
+        assert!(!clamped.keyboard);
+        assert!(!clamped.touchscreen);
+    }
+
+    #[test]
+    fn validate_notify_session_requires_owner_and_started_state() {
+        let mut manager = SessionManager::new();
+        let handle = SessionManager::generate_session_handle();
+        manager
+            .create_session(
+                handle.clone(),
+                ":1.42".to_string(),
+                "org.example.remote".to_string(),
+                PersistMode::None,
+            )
+            .unwrap();
+
+        // Unstarted session is rejected even for owner.
+        assert!(
+            RemoteDesktopInterface::validate_notify_session(&manager, &handle, ":1.42").is_err()
+        );
+
+        {
+            let session = manager.get_session_mut(&handle).unwrap();
+            session.select_devices(DeviceTypes::all()).unwrap();
+            session.start(vec![]).unwrap();
+        }
+
+        // Wrong sender is rejected.
+        assert!(
+            RemoteDesktopInterface::validate_notify_session(&manager, &handle, ":1.99").is_err()
+        );
+        // Owner of started session is accepted.
+        assert!(
+            RemoteDesktopInterface::validate_notify_session(&manager, &handle, ":1.42").is_ok()
+        );
     }
 }
