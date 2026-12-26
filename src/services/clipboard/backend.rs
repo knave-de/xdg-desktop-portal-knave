@@ -26,7 +26,7 @@ type PendingTransfers = Arc<Mutex<HashMap<u32, TransferRequest>>>;
 
 /// Clipboard backend using `ext-data-control-v1` or `wlr-data-control`.
 pub struct DataControlBackend {
-    clipboard: DataControl,
+    clipboard: Arc<DataControl>,
     pending: PendingTransfers,
     /// Health event sender for clipboard metrics.
     health_tx: Option<crate::health::HealthSender>,
@@ -40,8 +40,9 @@ impl DataControlBackend {
     /// Returns [`PortalError::Wayland`] if the connection cannot be made or
     /// no data-control protocol is usable.
     pub fn connect(options: &Options) -> Result<Self> {
-        let clipboard =
-            DataControl::connect_with(options).map_err(|e| PortalError::Wayland(e.to_string()))?;
+        let clipboard = Arc::new(
+            DataControl::connect_with(options).map_err(|e| PortalError::Wayland(e.to_string()))?,
+        );
         Ok(Self {
             clipboard,
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -111,6 +112,16 @@ impl ClipboardBackend for DataControlBackend {
             lamco_data_control::Error::Io(io) => PortalError::Io(io),
             other => wayland_error(&other),
         })
+    }
+
+    fn selection_reader(&self) -> Option<super::SelectionReader> {
+        let clipboard = Arc::clone(&self.clipboard);
+        Some(Arc::new(move |mime_type| {
+            clipboard.read(mime_type).map_err(|e| match e {
+                lamco_data_control::Error::Io(io) => PortalError::Io(io),
+                other => wayland_error(&other),
+            })
+        }))
     }
 
     fn update_source_data(&mut self, mime_type: &str, data: Vec<u8>) -> Result<()> {

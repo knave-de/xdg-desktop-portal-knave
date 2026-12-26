@@ -28,6 +28,10 @@ pub use background::BackgroundInterface;
 pub use clipboard::{
     ClipboardInterface, ClipboardSignal, PendingWriteEntry, PendingWrites, next_clipboard_serial,
 };
+pub(crate) use clipboard::{
+    PendingTransfer, cleanup_clipboard_session, handle_external_selection_change,
+    register_pending_transfer,
+};
 pub use email::EmailInterface;
 pub use global_shortcuts::GlobalShortcutsInterface;
 pub use input_capture::{

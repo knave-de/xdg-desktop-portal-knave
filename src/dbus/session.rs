@@ -109,7 +109,19 @@ impl SessionInterface {
             // Destroy any InputCapture barrier surfaces
             if session.is_input_capture_session {
                 if let Some(tx) = &self.input_capture_tx {
-                    let _ = tx.send(InputCaptureCommand::DestroySession { session_id });
+                    let _ = tx.send(InputCaptureCommand::DestroySession {
+                        session_id: session_id.clone(),
+                    });
+                }
+            }
+
+            // Release clipboard ownership and fail any pending transfers for this session.
+            if session.clipboard_enabled {
+                if let Ok(iface) = server
+                    .interface::<_, super::ClipboardInterface>("/org/freedesktop/portal/desktop")
+                    .await
+                {
+                    iface.get().await.cleanup_session(&session_id).await;
                 }
             }
         }
