@@ -1064,6 +1064,13 @@ impl InputBackend for WlrInputBackend {
         Ok(())
     }
 
+    fn ensure_notify_context(&mut self, session_id: &str, devices: DeviceTypes) -> Result<()> {
+        if !self.has_context(session_id) {
+            self.create_context(session_id, devices)?;
+        }
+        Ok(())
+    }
+
     fn inject_event(&mut self, session_id: &str, event: InputEvent) -> Result<()> {
         let needs_pointer_frame = matches!(event, InputEvent::Pointer(_));
         self.apply_event(session_id, &event)?;

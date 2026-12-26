@@ -4,7 +4,10 @@ use crate::{
     wayland::{CaptureCommand, ScreenshotData},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use knave_portal_api::{MAX_REQUEST, MAX_SOURCES, Operation, Reply, Request, Source};
+use knave_portal_api::{
+    InputPermissionChoice, InputPermissionReply, InputPermissionRequest, MAX_REQUEST, MAX_SOURCES,
+    Operation, Reply, Request, Source,
+};
 use std::{
     process::Stdio,
     sync::{Arc, mpsc},
@@ -329,6 +332,67 @@ pub(crate) fn thumbnail(frame: &ScreenshotData) -> Result<String, String> {
     }
     Ok(STANDARD.encode(png))
 }
+pub(crate) async fn confirm_input_permission(
+    request: InputPermissionRequest,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<InputPermissionChoice, String> {
+    if *cancel.borrow() {
+        return Ok(InputPermissionChoice::Deny);
+    }
+    request.validate()?;
+    let _permit = DIALOG
+        .try_acquire()
+        .map_err(|_| "another portal dialog is already active".to_owned())?;
+    let payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_REQUEST {
+        return Err("input permission request exceeds budget".into());
+    }
+    let mut child = Command::new(shell_binary())
+        .args(["--internal", "shell", "input-permission"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("could not start input permission UI: {e}"))?;
+    let operation = async {
+        let mut stdin = child.stdin.take().ok_or("missing permission UI stdin")?;
+        stdin.write_all(&payload).await.map_err(|e| e.to_string())?;
+        drop(stdin);
+        let stdout = child.stdout.take().ok_or("missing permission UI stdout")?;
+        let mut output = Vec::new();
+        stdout
+            .take(4097)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|e| e.to_string())?;
+        if output.len() > 4096 {
+            return Err("input permission reply exceeds budget".into());
+        }
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("input permission UI exited with {status}"));
+        }
+        if output.is_empty() {
+            return Ok(InputPermissionChoice::Deny);
+        }
+        let reply: InputPermissionReply =
+            serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+        reply.validate(&request)?;
+        Ok(reply.choice)
+    };
+    let result = tokio::select! {
+        result = operation => result,
+        _ = cancel.changed() => Ok(InputPermissionChoice::Deny),
+        () = tokio::time::sleep(Duration::from_secs(120)) => Err("input permission UI timed out".into()),
+    };
+    if child.id().is_some() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    result
+}
+
 pub(crate) fn sharing(
     request: Request,
     manager: Arc<tokio::sync::Mutex<crate::SessionManager>>,
