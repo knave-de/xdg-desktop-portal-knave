@@ -64,6 +64,10 @@ use crate::{
     types::{DeviceTypes, InputCaptureZone, PointerBarrier},
     wayland::{AvailableProtocols, InputCaptureCommand, SharedWaylandState},
 };
+use knave_portal_api::{InputPermissionChoice, InputPermissionKind, InputPermissionRequest};
+
+/// Maximum number of pointer barriers accepted from a single client call.
+const MAX_POINTER_BARRIERS: usize = 64;
 
 /// A barrier submitted via `SetPointerBarriers`, parsed but not yet
 /// validated: `(barrier_id, position)`, where `position` is `None` if the
@@ -201,6 +205,15 @@ impl InputCaptureInterface {
         protocol == InputProtocol::Eis
     }
 
+    /// Intersect requested capabilities with those supported by InputCapture.
+    fn clamp_capabilities(requested: DeviceTypes) -> DeviceTypes {
+        DeviceTypes {
+            keyboard: requested.keyboard,
+            pointer: requested.pointer,
+            touchscreen: false,
+        }
+    }
+
     /// Extract the required `capabilities` bitmask from options.
     ///
     /// Per spec, `capabilities` is required in `Start`'s options and must
@@ -217,7 +230,7 @@ impl InputCaptureInterface {
             )
             .into());
         }
-        Ok(DeviceTypes::from_bits(bits))
+        Ok(Self::clamp_capabilities(DeviceTypes::from_bits(bits)))
     }
 
     /// Extract a `(i32, i32, i32, i32)` tuple from an options-style value.
@@ -423,12 +436,55 @@ impl InputCaptureInterface {
             return Ok((Response::Other.to_u32(), empty_results()));
         }
 
-        let request_iface = super::RequestInterface::new(Arc::clone(&self.session_manager));
+        let (request_iface, cancelled) = super::RequestInterface::cancellable();
         let _ = server.at(&handle, request_iface).await;
 
         let persist_mode = Self::get_persist_mode(&options);
-        let capabilities = get_option_u32(&options, "capabilities")
-            .map_or_else(DeviceTypes::all, DeviceTypes::from_bits);
+        let capabilities = Self::clamp_capabilities(
+            get_option_u32(&options, "capabilities")
+                .map_or_else(DeviceTypes::all, DeviceTypes::from_bits),
+        );
+        if capabilities.to_bits() == 0 {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Ok((Response::Other.to_u32(), empty_results()));
+        }
+
+        let consent = crate::picker::confirm_input_permission(
+            InputPermissionRequest {
+                request_id: handle.to_string(),
+                app_id: app_id.to_string(),
+                kind: InputPermissionKind::InputCapture,
+                keyboard: capabilities.keyboard,
+                pointer: capabilities.pointer,
+                touchscreen: capabilities.touchscreen,
+                clipboard: false,
+                screen_share: false,
+                persistent: persist_mode == PersistMode::Persistent,
+            },
+            cancelled,
+        )
+        .await;
+        match consent {
+            Ok(InputPermissionChoice::Allow) => {}
+            Ok(InputPermissionChoice::Deny) => {
+                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+                tracing::info!(
+                    session_id = %session_handle,
+                    app_id = %app_id,
+                    "InputCapture.CreateSession denied by user"
+                );
+                return Ok((Response::Cancelled.to_u32(), empty_results()));
+            }
+            Err(error) => {
+                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+                tracing::warn!(
+                    session_id = %session_handle,
+                    error = %error,
+                    "InputCapture consent prompt failed"
+                );
+                return Ok((Response::Other.to_u32(), empty_results()));
+            }
+        }
 
         let mut manager = self.session_manager.lock().await;
         let result = match manager.create_session(
@@ -439,19 +495,26 @@ impl InputCaptureInterface {
         ) {
             Ok(session) => {
                 session.is_input_capture_session = true;
-                let _ = session.select_devices(capabilities);
-                let negotiated = session.device_types;
-                let _ = session.start(vec![]);
-                drop(manager);
+                if let Err(e) = session
+                    .select_devices(capabilities)
+                    .and_then(|()| session.start(vec![]))
+                {
+                    tracing::error!(error = %e, "InputCapture.CreateSession failed to start");
+                    let _ = manager.close_session(&session_handle);
+                    Ok((Response::Other.to_u32(), empty_results()))
+                } else {
+                    let negotiated = session.device_types;
+                    drop(manager);
 
-                self.register_session_object(server, &session_handle).await;
+                    self.register_session_object(server, &session_handle).await;
 
-                let mut results = HashMap::new();
-                results.insert(
-                    "capabilities".to_string(),
-                    OwnedValue::from(negotiated.to_bits()),
-                );
-                Ok((Response::Success.to_u32(), results))
+                    let mut results = HashMap::new();
+                    results.insert(
+                        "capabilities".to_string(),
+                        OwnedValue::from(negotiated.to_bits()),
+                    );
+                    Ok((Response::Success.to_u32(), results))
+                }
             }
             Err(e) => {
                 tracing::error!(error = %e, "InputCapture.CreateSession failed");
@@ -549,13 +612,60 @@ impl InputCaptureInterface {
             return Ok((Response::Other.to_u32(), empty_results()));
         }
 
-        let request_iface = super::RequestInterface::for_session(
-            Arc::clone(&self.session_manager),
-            session_handle.to_string(),
-        );
+        let (request_iface, cancelled) = super::RequestInterface::cancellable();
         let _ = server.at(&handle, request_iface).await;
 
         let requested = Self::get_required_capabilities(&options)?;
+        if requested.to_bits() == 0 {
+            let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+            return Ok((Response::Other.to_u32(), empty_results()));
+        }
+
+        let (clipboard_enabled, persist_mode) = {
+            let manager = self.session_manager.lock().await;
+            Self::validate_input_capture_session(&manager, &session_handle, app_id, &sender)?;
+            let session = manager
+                .get_session(&session_handle)
+                .ok_or_else(|| PortalError::SessionNotFound(session_handle.to_string()))?;
+            (session.clipboard_enabled, session.persist_mode)
+        };
+
+        let consent = crate::picker::confirm_input_permission(
+            InputPermissionRequest {
+                request_id: handle.to_string(),
+                app_id: app_id.to_string(),
+                kind: InputPermissionKind::InputCapture,
+                keyboard: requested.keyboard,
+                pointer: requested.pointer,
+                touchscreen: requested.touchscreen,
+                clipboard: clipboard_enabled,
+                screen_share: false,
+                persistent: persist_mode == PersistMode::Persistent,
+            },
+            cancelled,
+        )
+        .await;
+        match consent {
+            Ok(InputPermissionChoice::Allow) => {}
+            Ok(InputPermissionChoice::Deny) => {
+                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+                tracing::info!(
+                    session_id = %session_handle,
+                    app_id = %app_id,
+                    "InputCapture.Start denied by user"
+                );
+                return Ok((Response::Cancelled.to_u32(), empty_results()));
+            }
+            Err(error) => {
+                let _ = server.remove::<super::RequestInterface, _>(&handle).await;
+                tracing::warn!(
+                    session_id = %session_handle,
+                    error = %error,
+                    "InputCapture consent prompt failed"
+                );
+                return Ok((Response::Other.to_u32(), empty_results()));
+            }
+        }
 
         let mut manager = self.session_manager.lock().await;
         Self::validate_input_capture_session(&manager, &session_handle, app_id, &sender)?;
@@ -679,6 +789,13 @@ impl InputCaptureInterface {
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("Missing sender".to_string()))?
             .to_string();
+
+        if barriers.len() > MAX_POINTER_BARRIERS {
+            return Err(PortalError::InvalidArgument(format!(
+                "too many pointer barriers (max {MAX_POINTER_BARRIERS})"
+            ))
+            .into());
+        }
 
         let request_iface = super::RequestInterface::for_session(
             Arc::clone(&self.session_manager),
@@ -1117,6 +1234,14 @@ mod tests {
         assert!(InputCaptureInterface::protocol_supports_input_capture(
             InputProtocol::Eis
         ));
+    }
+
+    #[test]
+    fn test_clamp_capabilities_drops_touchscreen() {
+        let clamped = InputCaptureInterface::clamp_capabilities(DeviceTypes::all());
+        assert!(clamped.keyboard);
+        assert!(clamped.pointer);
+        assert!(!clamped.touchscreen);
     }
 
     #[test]
