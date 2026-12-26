@@ -36,6 +36,7 @@ version.
 | `Screenshot` | v2 | Interactive monitor capture to PNG | -- |
 | `GlobalShortcuts` | v2 | Villain desktop shortcut registry | -- |
 | `Background` | v2 | Shell consent dialog and compositor window state | Autostart is unavailable |
+| `Clipboard` | v1 | ext-data-control-v1 | wlr-data-control-v1 |
 
 Applications register through the standard XDG GlobalShortcuts portal. Knave
 binds requested preferred triggers when they do not collide with compositor
@@ -52,8 +53,8 @@ backend process; without a process-liveness source, such entries remain cached
 until denied or the backend restarts. The deprecated `EnableAutostart` method
 returns false.
 
-The shipped descriptor advertises these five interfaces. RemoteDesktop,
-InputCapture, Clipboard, cursor metadata and native color picking
+The shipped descriptor advertises these six interfaces (plus `Email`).
+RemoteDesktop, InputCapture, cursor metadata and native color picking
 are not part of the supported Knave integration. PickColor returns NotSupported.
 The backend claims its D-Bus name and serves Settings, Email, Background and
 GlobalShortcuts before connecting to Wayland or PipeWire. Capture interfaces
@@ -168,6 +169,7 @@ org.freedesktop.impl.portal.Settings=knave
 org.freedesktop.impl.portal.Screenshot=knave
 org.freedesktop.impl.portal.GlobalShortcuts=knave
 org.freedesktop.impl.portal.Background=knave
+org.freedesktop.impl.portal.Clipboard=knave
 org.freedesktop.impl.portal.FileChooser=knavefiles;gtk
 ```
 

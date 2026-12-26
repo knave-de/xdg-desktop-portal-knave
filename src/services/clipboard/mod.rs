@@ -8,9 +8,15 @@
 mod backend;
 
 pub use backend::DataControlBackend;
+use std::sync::Arc;
+
 use lamco_data_control::{Options, Preference};
 
 use crate::{error::Result, types::ClipboardData, wayland::AvailableProtocols};
+
+/// Thread-safe closure that reads the current Wayland selection without
+/// holding the outer `ClipboardBackend` mutex.
+pub type SelectionReader = Arc<dyn Fn(&str) -> Result<Option<Vec<u8>>> + Send + Sync>;
 
 /// Clipboard protocol in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +114,12 @@ pub trait ClipboardBackend: Send + Sync {
     ///
     /// Returns the data bytes, or None if the MIME type is not available.
     fn read_selection(&self, mime_type: &str) -> Result<Option<Vec<u8>>>;
+
+    /// Return a lock-free reader closure for blocking reads that must not hold
+    /// an outer backend mutex (e.g. while `complete_transfer` answers a paste).
+    fn selection_reader(&self) -> Option<SelectionReader> {
+        None
+    }
 
     /// Update source data for a MIME type after `set_clipboard`.
     ///

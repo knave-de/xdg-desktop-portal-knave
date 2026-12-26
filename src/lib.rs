@@ -259,12 +259,13 @@ impl PortalBackend {
             ScreenCastInterface, ScreenshotInterface,
         };
         let mut tasks = tokio::task::JoinSet::new();
-        // Create clipboard interface with shared pending_writes
+        // Create clipboard interface with shared transfer and ownership state
         let clipboard_iface = ClipboardInterface::new(
             Arc::clone(&self.session_manager),
             self.clipboard_backend.clone(),
         );
-        let pending_writes = clipboard_iface.pending_writes();
+        let pending_transfers = clipboard_iface.pending_transfers();
+        let owner_session = clipboard_iface.owner_session();
 
         let path = PORTAL_PATH;
         let server = connection.object_server();
@@ -332,28 +333,38 @@ impl PortalBackend {
         }
         tracing::info!("Capture interfaces registered");
 
-        // Set up clipboard signal bridge: Wayland on_selection_changed → D-Bus SelectionOwnerChanged
+        // Set up clipboard signal bridge:
+        // Wayland on_selection_changed -> D-Bus SelectionOwnerChanged
+        // Wayland on_transfer_requested -> D-Bus SelectionTransfer (owner only)
         if let Some(ref clipboard_backend) = self.clipboard_backend {
             let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel::<ClipboardSignal>();
             let session_manager = Arc::clone(&self.session_manager);
             let dbus_conn = connection.clone();
+            let bridge_backend = Arc::clone(clipboard_backend);
 
-            // Register the on_selection_changed callback to send signals via channel
             {
+                let change_tx = signal_tx.clone();
+                let transfer_tx = signal_tx;
                 let mut backend = clipboard_backend.lock().await;
                 backend.on_selection_changed(Box::new(move |mime_types| {
-                    let _ = signal_tx.send(ClipboardSignal::SelectionOwnerChanged { mime_types });
+                    let _ = change_tx.send(ClipboardSignal::SelectionOwnerChanged { mime_types });
+                }));
+                backend.on_transfer_requested(Box::new(move |serial, mime_type| {
+                    let _ =
+                        transfer_tx.send(ClipboardSignal::SelectionTransfer { mime_type, serial });
                 }));
             }
 
-            // Spawn task to receive clipboard signals and emit D-Bus signals
-            let pending_writes_clone = pending_writes;
+            let pending_transfers_clone = pending_transfers;
+            let owner_session_clone = owner_session;
             tasks.spawn(async move {
                 Self::clipboard_signal_bridge(
                     dbus_conn,
                     session_manager,
                     signal_rx,
-                    pending_writes_clone,
+                    pending_transfers_clone,
+                    owner_session_clone,
+                    bridge_backend,
                 )
                 .await;
             });
@@ -497,8 +508,19 @@ impl PortalBackend {
                         if session.is_input_capture_session {
                             if let Some(tx) = &input_capture_tx {
                                 let _ = tx.send(wayland::InputCaptureCommand::DestroySession {
-                                    session_id,
+                                    session_id: session_id.clone(),
                                 });
+                            }
+                        }
+
+                        // Release clipboard ownership and fail any pending transfers.
+                        if session.clipboard_enabled {
+                            if let Ok(iface) = connection
+                                .object_server()
+                                .interface::<_, dbus::ClipboardInterface>(PORTAL_PATH)
+                                .await
+                            {
+                                iface.get().await.cleanup_session(&session_id).await;
                             }
                         }
 
@@ -524,13 +546,15 @@ impl PortalBackend {
     /// Bridge clipboard signals from Wayland to D-Bus.
     ///
     /// Receives `ClipboardSignal` messages from the Wayland event loop
-    /// (via the `on_selection_changed` callback) and emits corresponding
-    /// D-Bus signals on all clipboard-enabled sessions.
+    /// and emits `SelectionOwnerChanged` to all clipboard-enabled sessions
+    /// and `SelectionTransfer` only to the session that owns the selection.
     async fn clipboard_signal_bridge(
         connection: zbus::Connection,
         session_manager: Arc<Mutex<SessionManager>>,
         mut signal_rx: tokio::sync::mpsc::UnboundedReceiver<dbus::ClipboardSignal>,
-        pending_writes: dbus::PendingWrites,
+        pending_transfers: Arc<std::sync::Mutex<HashMap<u32, dbus::PendingTransfer>>>,
+        owner_session: Arc<std::sync::Mutex<Option<String>>>,
+        clipboard_backend: Arc<Mutex<Box<dyn ClipboardBackend>>>,
     ) {
         use dbus::ClipboardSignal;
         use zbus::zvariant::{OwnedValue, Value};
@@ -540,6 +564,13 @@ impl PortalBackend {
         while let Some(signal) = signal_rx.recv().await {
             match signal {
                 ClipboardSignal::SelectionOwnerChanged { mime_types } => {
+                    dbus::handle_external_selection_change(
+                        &owner_session,
+                        &pending_transfers,
+                        Some(&clipboard_backend),
+                    )
+                    .await;
+
                     let manager = session_manager.lock().await;
                     let handles = manager.clipboard_session_handles();
                     drop(manager);
@@ -548,25 +579,18 @@ impl PortalBackend {
                         continue;
                     }
 
-                    // Build the options map with mime_types and session_is_owner=false
-                    // (the compositor owns the selection, not our portal client)
                     let mut options: HashMap<String, OwnedValue> = HashMap::new();
-
-                    // Convert mime_types to OwnedValue (array of strings)
                     let mime_array: Vec<Value<'_>> =
                         mime_types.iter().map(|s| Value::from(s.as_str())).collect();
                     if let Ok(val) = OwnedValue::try_from(Value::Array(mime_array.into())) {
                         options.insert("mime_types".to_string(), val);
                     }
-
                     options.insert("session_is_owner".to_string(), OwnedValue::from(false));
 
-                    // Emit signal on each clipboard-enabled session
                     let iface_ref = connection
                         .object_server()
-                        .interface::<_, dbus::ClipboardInterface>("/org/freedesktop/portal/desktop")
+                        .interface::<_, dbus::ClipboardInterface>(PORTAL_PATH)
                         .await;
-
                     if let Ok(iface) = iface_ref {
                         let ctx = iface.signal_emitter();
                         for handle in &handles {
@@ -593,61 +617,103 @@ impl PortalBackend {
                     );
                 }
                 ClipboardSignal::SelectionTransfer { mime_type, serial } => {
-                    let manager = session_manager.lock().await;
-                    let handles = manager.clipboard_session_handles();
-                    drop(manager);
-
-                    if handles.is_empty() {
-                        continue;
-                    }
-
-                    // Register a pending write entry so SelectionWrite can store data
-                    if let Ok(mut writes) = pending_writes.lock() {
-                        writes.insert(
-                            serial,
-                            dbus::PendingWriteEntry {
-                                mime_type: mime_type.clone(),
-                                data: None,
-                            },
-                        );
-                    }
-
-                    let iface_ref = connection
-                        .object_server()
-                        .interface::<_, dbus::ClipboardInterface>("/org/freedesktop/portal/desktop")
-                        .await;
-
-                    if let Ok(iface) = iface_ref {
-                        let ctx = iface.signal_emitter();
-                        for handle in &handles {
-                            if let Err(e) = dbus::ClipboardInterface::emit_selection_transfer(
-                                ctx,
-                                handle.clone(),
-                                &mime_type,
-                                serial,
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    session = %handle,
-                                    error = %e,
-                                    "Failed to emit SelectionTransfer signal"
-                                );
-                            }
-                        }
-                    }
-
-                    tracing::debug!(
-                        serial = serial,
-                        mime_type = %mime_type,
-                        session_count = handles.len(),
-                        "Emitted SelectionTransfer to clipboard sessions"
-                    );
+                    Self::forward_selection_transfer(
+                        &connection,
+                        &session_manager,
+                        &pending_transfers,
+                        &owner_session,
+                        &clipboard_backend,
+                        mime_type,
+                        serial,
+                    )
+                    .await;
                 }
             }
         }
 
         tracing::warn!("Clipboard signal bridge stopped");
+    }
+
+    async fn forward_selection_transfer(
+        connection: &zbus::Connection,
+        session_manager: &Arc<Mutex<SessionManager>>,
+        pending_transfers: &Arc<std::sync::Mutex<HashMap<u32, dbus::PendingTransfer>>>,
+        owner_session: &Arc<std::sync::Mutex<Option<String>>>,
+        clipboard_backend: &Arc<Mutex<Box<dyn ClipboardBackend>>>,
+        mime_type: String,
+        serial: u32,
+    ) {
+        let owner =
+            dbus::register_pending_transfer(owner_session, pending_transfers, serial, &mime_type);
+        let Some(owner_path) = owner else {
+            let mut backend = clipboard_backend.lock().await;
+            let _ = backend.complete_transfer(serial, None);
+            return;
+        };
+
+        let Ok(owner_handle) = zbus::zvariant::ObjectPath::try_from(owner_path.as_str()) else {
+            dbus::cleanup_clipboard_session(
+                &owner_path,
+                owner_session,
+                pending_transfers,
+                Some(clipboard_backend),
+            )
+            .await;
+            return;
+        };
+
+        let is_active = {
+            let manager = session_manager.lock().await;
+            manager
+                .get_session(&owner_handle)
+                .is_some_and(|s| s.clipboard_enabled && s.state != SessionState::Closed)
+        };
+        if !is_active {
+            dbus::cleanup_clipboard_session(
+                &owner_path,
+                owner_session,
+                pending_transfers,
+                Some(clipboard_backend),
+            )
+            .await;
+            return;
+        }
+
+        let iface_ref = connection
+            .object_server()
+            .interface::<_, dbus::ClipboardInterface>(PORTAL_PATH)
+            .await;
+
+        if let Ok(iface) = iface_ref {
+            let ctx = iface.signal_emitter();
+            if let Err(e) = dbus::ClipboardInterface::emit_selection_transfer(
+                ctx,
+                owner_handle.clone(),
+                &mime_type,
+                serial,
+            )
+            .await
+            {
+                tracing::warn!(
+                    session = %owner_handle,
+                    serial,
+                    error = %e,
+                    "Failed to emit SelectionTransfer signal"
+                );
+                let mut backend = clipboard_backend.lock().await;
+                let _ = backend.complete_transfer(serial, None);
+            }
+        } else {
+            let mut backend = clipboard_backend.lock().await;
+            let _ = backend.complete_transfer(serial, None);
+        }
+
+        tracing::debug!(
+            serial = serial,
+            mime_type = %mime_type,
+            session = %owner_handle,
+            "Emitted SelectionTransfer to owning clipboard session"
+        );
     }
 
     /// Monitor Wayland output changes and propagate to capture backends.
