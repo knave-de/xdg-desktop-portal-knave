@@ -672,7 +672,7 @@ dependencies = [
 [[package]]
 name = "knave-portal-api"
 version = "0.0.2"
-source = "git+https://github.com/knave-de/knave.git?tag=v0.0.2#c43dbdb441ecf9ef3c4cb4943bfc0ce6544e06ac"
+source = "git+https://github.com/knave-de/knave.git?rev=cb2292a412188c076bbefad37ac9255bf2adfcf4#cb2292a412188c076bbefad37ac9255bf2adfcf4"
 dependencies = [
  "serde",
  "serde_json",

@@ -98,6 +98,11 @@ pub trait InputBackend: Send + Sync {
     /// Releases all resources associated with the session's input context.
     fn destroy_context(&mut self, session_id: &str) -> Result<()>;
 
+    /// Ensure a context exists for D-Bus `Notify*` injection without opening an EIS socket.
+    fn ensure_notify_context(&mut self, _session_id: &str, _devices: DeviceTypes) -> Result<()> {
+        Ok(())
+    }
+
     /// Inject an input event for a session.
     ///
     /// For EIS: Events come from the client via socket; this is typically a no-op

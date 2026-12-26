@@ -408,6 +408,13 @@ impl InputBackend for EisBridgeBackend {
         Ok(())
     }
 
+    fn ensure_notify_context(&mut self, session_id: &str, devices: DeviceTypes) -> Result<()> {
+        if !self.wlr.has_context(session_id) {
+            self.wlr.create_context(session_id, devices)?;
+        }
+        Ok(())
+    }
+
     fn inject_event(&mut self, session_id: &str, event: InputEvent) -> Result<()> {
         // D-Bus Notify* methods bypass EIS and go directly to wlr.
         // This supports the dual-path model: clients can use either
