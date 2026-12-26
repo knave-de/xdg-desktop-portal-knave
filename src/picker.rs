@@ -329,6 +329,101 @@ pub(crate) fn thumbnail(frame: &ScreenshotData) -> Result<String, String> {
     }
     Ok(STANDARD.encode(png))
 }
+pub(crate) async fn pick_color(
+    app_id: &str,
+    id: &str,
+    frame: &ScreenshotData,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<[f64; 3]>, String> {
+    if *cancel.borrow() {
+        return Ok(None);
+    }
+    let _permit = DIALOG
+        .try_acquire()
+        .map_err(|_| "another portal dialog is active")?;
+
+    let expected = (frame.stride as usize)
+        .checked_mul(frame.height as usize)
+        .ok_or("captured frame size overflow")?;
+    if frame.data.len() < expected {
+        return Err("captured frame buffer is truncated".into());
+    }
+
+    let mut temp = tempfile::Builder::new()
+        .prefix("knave-color-pick-")
+        .suffix(".raw")
+        .tempfile()
+        .map_err(|e| format!("failed to create color picker frame file: {e}"))?;
+    std::io::Write::write_all(&mut temp, &frame.data[..expected])
+        .map_err(|e| format!("failed to write color picker frame file: {e}"))?;
+    std::io::Write::flush(&mut temp)
+        .map_err(|e| format!("failed to flush color picker frame file: {e}"))?;
+
+    let request = knave_portal_api::ColorPickerRequest {
+        request_id: id.into(),
+        app_id: app_id.into(),
+        frame_path: temp.path().to_string_lossy().into_owned(),
+        width: frame.width,
+        height: frame.height,
+        stride: frame.stride,
+        format_raw: frame.format_raw,
+    };
+    request.validate()?;
+    let payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_REQUEST {
+        return Err("color picker request exceeds budget".into());
+    }
+
+    let mut command = Command::new(shell_binary());
+    command.args(["--internal", "shell", "color-picker"]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("could not start native color picker UI: {e}"))?;
+
+    let operation = async {
+        let mut stdin = child.stdin.take().ok_or("missing color picker stdin")?;
+        stdin.write_all(&payload).await.map_err(|e| e.to_string())?;
+        drop(stdin);
+        let stdout = child.stdout.take().ok_or("missing color picker stdout")?;
+        let mut output = Vec::new();
+        stdout
+            .take(4097)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|e| e.to_string())?;
+        if output.len() > 4096 {
+            return Err("color picker reply exceeds budget".into());
+        }
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("color picker UI exited with {status}"));
+        }
+        if output.is_empty() {
+            return Ok(None);
+        }
+        let reply: knave_portal_api::ColorPickerReply =
+            serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+        reply.validate(&request)?;
+        Ok(reply.color)
+    };
+
+    let result = tokio::select! {
+        result = operation => result,
+        _ = cancel.changed() => Ok(None),
+        () = tokio::time::sleep(Duration::from_secs(120)) => Err("color picker UI timed out".into()),
+    };
+    if child.id().is_some() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    drop(temp);
+    result
+}
+
 pub(crate) fn sharing(
     request: Request,
     manager: Arc<tokio::sync::Mutex<crate::SessionManager>>,
