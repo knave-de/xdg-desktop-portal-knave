@@ -205,8 +205,7 @@ Canonical preferences live in `~/.config/knave/config.toml` (honoring
 Settings portal mirrors Knave's effective appearance rather than keeping its
 own theme settings:
 
-- `color-scheme` follows `[appearance.theme] mode`; `system` resolves to dark,
-  as on every Knave surface, so applications see 1 (dark) or 2 (light).
+- `color-scheme` follows `[appearance.theme] mode`: 1 (dark) or 2 (light).
 - `contrast` follows `[appearance.theme] contrast`.
 - `accent-color` is the active theme's `--accent` (or `--primary`) from
   `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css`, falling back to the

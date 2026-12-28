@@ -12,8 +12,7 @@
 //! configuration (built-in, system, and user layers) so applications never
 //! disagree with Knave surfaces:
 //!
-//! - `color-scheme` follows `[appearance.theme].mode`; `system` resolves to dark
-//!   like every Knave surface, so the value is 1 (dark) or 2 (light).
+//! - `color-scheme` follows `[appearance.theme].mode`: 1 (dark) or 2 (light).
 //! - `contrast` follows `[appearance.theme].contrast`.
 //! - `accent-color` is the active theme's accent: `--accent` (or `--primary`)
 //!   from `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css` when present,
@@ -631,7 +630,7 @@ mod tests {
 
     #[test]
     fn color_scheme_follows_effective_knave_theme() {
-        let cases = [("dark", 1), ("light", 2), ("system", 1)];
+        let cases = [("dark", 1), ("light", 2)];
         for (mode, expected) in cases {
             let config = config(&format!("[appearance.theme]\nmode = \"{mode}\"\n"));
             let appearance =
@@ -709,7 +708,6 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let dark = config("[appearance.theme]\nmode = \"dark\"\n");
         let light = config("[appearance.theme]\nmode = \"light\"\n");
-        let system = config("[appearance.theme]\nmode = \"system\"\n");
         assert_rgb_close(
             theme_accent(&dark.appearance, Some(data.path())),
             DARK_ACCENT,
@@ -718,7 +716,7 @@ mod tests {
             theme_accent(&light.appearance, Some(data.path())),
             LIGHT_ACCENT,
         );
-        assert_rgb_close(theme_accent(&system.appearance, None), DARK_ACCENT);
+        assert_rgb_close(theme_accent(&dark.appearance, None), DARK_ACCENT);
         assert_rgb_close(DARK_ACCENT, (96.0 / 255.0, 203.0 / 255.0, 237.0 / 255.0));
         assert_rgb_close(LIGHT_ACCENT, (0.0, 122.0 / 255.0, 156.0 / 255.0));
     }
@@ -800,7 +798,7 @@ mod tests {
     fn theme_css_path_rejects_unsafe_names() {
         let data = Path::new("/data");
         assert_eq!(
-            theme_css_path(data, "custom_theme-2", Theme::System),
+            theme_css_path(data, "custom_theme-2", Theme::Dark),
             Some(PathBuf::from("/data/knave/themes/custom_theme-2/dark.css"))
         );
         assert_eq!(
