@@ -208,9 +208,11 @@ own theme settings:
 - `color-scheme` follows `[appearance.theme] mode`; `system` resolves to dark,
   as on every Knave surface, so applications see 1 (dark) or 2 (light).
 - `contrast` follows `[appearance.theme] contrast`.
-- `accent-color` is the active theme's `--accent` (or `--primary`) from
-  `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css`, falling back to the
-  bundled Knave accent for the mode (`#60CBED` dark, `#007A9C` light).
+- `accent-color` is `--accent` resolved by Knave UI from the effective
+  appearance profile (`mode`, `contrast`, and `chroma`) and the active theme
+  CSS at `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css`, including CSS
+  aliases. Without a usable declaration it falls back to the bundled Knave
+  accent for that profile.
 
 The remaining `[portal]` options are:
 

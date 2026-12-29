@@ -15,9 +15,10 @@
 //! - `color-scheme` follows `[appearance.theme].mode`; `system` resolves to dark
 //!   like every Knave surface, so the value is 1 (dark) or 2 (light).
 //! - `contrast` follows `[appearance.theme].contrast`.
-//! - `accent-color` is the active theme's accent: `--accent` (or `--primary`)
-//!   from `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css` when present,
-//!   otherwise the bundled Knave accent for the effective mode.
+//! - `accent-color` is `--accent` resolved by Knave UI from the effective
+//!   appearance profile (`mode`, `contrast`, and `chroma`) and the active
+//!   theme CSS at `$XDG_DATA_HOME/knave/themes/<theme>/<dark|light>.css`,
+//!   falling back to the bundled Knave accent for that profile.
 //! - `reduced-motion` follows `[portal] reduced_motion`.
 //!
 //! `org.gnome.desktop.wm.preferences` `button-layout` follows
@@ -41,7 +42,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use knave_config::{AppearanceConfig, Config, Theme};
+use knave_config::{AppearanceConfig, ChromaPreference, Config, ContrastPreference, Theme};
+use knave_ui::toolkit::{Chroma, Contrast, Element, Scene, Theme as UiTheme, ThemePolicy, Widget};
 use zbus::{
     interface,
     object_server::SignalEmitter,
@@ -54,10 +56,6 @@ const NS_APPEARANCE: &str = "org.freedesktop.appearance";
 /// The GNOME window-manager namespace GTK reads its titlebar button layout from.
 const NS_WM_PREFERENCES: &str = "org.gnome.desktop.wm.preferences";
 
-/// Bundled Knave dark accent, `#60CBED`.
-const DARK_ACCENT: Rgb = (96.0 / 255.0, 203.0 / 255.0, 237.0 / 255.0);
-/// Bundled Knave light accent, `#007A9C`.
-const LIGHT_ACCENT: Rgb = (0.0, 122.0 / 255.0, 156.0 / 255.0);
 /// Matches the Knave UI theme loader limit.
 const MAX_THEME_CSS_BYTES: u64 = 64 * 1024;
 /// Neutral fallback used only when the Knave configuration cannot be read.
@@ -170,144 +168,74 @@ fn load_theme_css(path: &Path) -> std::io::Result<Option<String>> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// Accent of the active Knave theme for its effective mode.
-fn theme_accent(appearance: &AppearanceConfig, data_home: Option<&Path>) -> Rgb {
-    let theme = appearance.effective_theme();
-    let bundled = if theme.is_light() {
-        LIGHT_ACCENT
-    } else {
-        DARK_ACCENT
+/// Map Knave configuration appearance onto Knave UI's theme policy.
+fn appearance_policy(appearance: &AppearanceConfig) -> ThemePolicy {
+    let scheme = match appearance.effective_theme() {
+        Theme::Light => UiTheme::Light,
+        Theme::Dark | Theme::System => UiTheme::Dark,
     };
+    let contrast = match appearance.contrast {
+        ContrastPreference::Standard => Contrast::Standard,
+        ContrastPreference::High => Contrast::High,
+    };
+    let chroma = match appearance.chroma {
+        ChromaPreference::FullColor => Chroma::FullColor,
+        ChromaPreference::Monochrome => Chroma::Monochrome,
+    };
+    ThemePolicy::new(scheme, contrast, chroma)
+}
+
+/// Resolve `--accent` through Knave UI's stylesheet cascade and CSS aliases.
+fn policy_accent(policy: ThemePolicy, css: &str) -> Result<Rgb, String> {
+    let mut scene = Scene::new(Element::new(0, Widget::Panel))
+        .map_err(|error| format!("could not create theme scene: {error}"))?;
+    scene
+        .set_theme_policy_stylesheets(policy, "", css)
+        .map_err(|error| format!("invalid theme CSS: {error}"))?;
+    let color = scene
+        .theme_color("--accent")
+        .ok_or_else(|| "theme CSS did not resolve --accent to a color".to_owned())?;
+    Ok((
+        f64::from(color.red) / 255.0,
+        f64::from(color.green) / 255.0,
+        f64::from(color.blue) / 255.0,
+    ))
+}
+
+fn bundled_theme_accent(policy: ThemePolicy) -> Rgb {
+    policy_accent(policy, "").unwrap_or_else(|error| {
+        tracing::warn!(%error, "Knave UI bundled theme did not resolve --accent");
+        UNCONFIGURED_ACCENT
+    })
+}
+
+/// Accent of the active Knave appearance profile and theme CSS.
+fn theme_accent(appearance: &AppearanceConfig, data_home: Option<&Path>) -> Rgb {
+    let policy = appearance_policy(appearance);
+    let bundled = bundled_theme_accent(policy);
+    let theme = appearance.effective_theme();
     let Some(path) = data_home.and_then(|data| theme_css_path(data, &appearance.theme_name, theme))
     else {
         return bundled;
     };
     match load_theme_css(&path) {
-        Ok(Some(css)) => css_accent(&css).unwrap_or(bundled),
+        Ok(Some(css)) => match policy_accent(policy, &css) {
+            Ok(accent) => accent,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "using the bundled accent for invalid theme CSS"
+                );
+                bundled
+            }
+        },
         Ok(None) => bundled,
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "using the bundled accent for unreadable theme CSS");
             bundled
         }
     }
-}
-
-/// Resolve `--accent` (falling back to `--primary`) from theme CSS.
-///
-/// Later declarations win, matching the cascade for the `:root` variables
-/// Knave themes define. `var()` references resolve one level against these
-/// two variables.
-fn css_accent(css: &str) -> Option<Rgb> {
-    let mut accent = None;
-    let mut primary = None;
-    for declaration in strip_css_comments(css).split([';', '{', '}']) {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = value
-            .strip_suffix("!important")
-            .map_or(value, str::trim_end);
-        match name.trim() {
-            "--accent" => accent = Some(value.to_owned()),
-            "--primary" => primary = Some(value.to_owned()),
-            _ => {}
-        }
-    }
-    let resolve = |value: &str| -> Option<Rgb> {
-        let Some(inner) = value
-            .strip_prefix("var(")
-            .and_then(|rest| rest.strip_suffix(')'))
-        else {
-            return parse_css_color(value);
-        };
-        let (name, fallback) = inner
-            .split_once(',')
-            .map_or((inner.trim(), None), |(name, fallback)| {
-                (name.trim(), Some(fallback.trim()))
-            });
-        let referenced = match name {
-            "--primary" => primary.as_deref(),
-            "--accent" => accent.as_deref(),
-            _ => None,
-        };
-        referenced
-            .and_then(parse_css_color)
-            .or_else(|| fallback.and_then(parse_css_color))
-    };
-    accent
-        .as_deref()
-        .and_then(resolve)
-        .or_else(|| primary.as_deref().and_then(resolve))
-}
-
-fn strip_css_comments(css: &str) -> String {
-    let mut output = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        output.push_str(&rest[..start]);
-        match rest[start + 2..].find("*/") {
-            Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => return output,
-        }
-    }
-    output.push_str(rest);
-    output
-}
-
-/// Parse `#rgb[a]`, `#rrggbb[aa]`, and `rgb()`/`rgba()` colors, ignoring alpha.
-fn parse_css_color(value: &str) -> Option<Rgb> {
-    let value = value.trim();
-    if let Some(hex) = value.strip_prefix('#') {
-        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        let channel = |digits: &str| u8::from_str_radix(digits, 16).ok();
-        let (r, g, b) = match hex.len() {
-            3 | 4 => {
-                let expand = |index: usize| channel(&hex[index..=index]).map(|n| n * 17);
-                (expand(0)?, expand(1)?, expand(2)?)
-            }
-            6 | 8 => (
-                channel(&hex[0..2])?,
-                channel(&hex[2..4])?,
-                channel(&hex[4..6])?,
-            ),
-            _ => return None,
-        };
-        return Some((
-            f64::from(r) / 255.0,
-            f64::from(g) / 255.0,
-            f64::from(b) / 255.0,
-        ));
-    }
-    let lower = value.to_ascii_lowercase();
-    let arguments = lower
-        .strip_prefix("rgba(")
-        .or_else(|| lower.strip_prefix("rgb("))?
-        .strip_suffix(')')?;
-    let color = arguments.split('/').next()?;
-    let channels: Vec<&str> = if color.contains(',') {
-        color.split(',').map(str::trim).collect()
-    } else {
-        color.split_whitespace().collect()
-    };
-    let channels = match channels.as_slice() {
-        [r, g, b] | [r, g, b, _] => [*r, *g, *b],
-        _ => return None,
-    };
-    let mut rgb = [0.0; 3];
-    for (slot, channel) in rgb.iter_mut().zip(channels) {
-        let value = match channel.strip_suffix('%') {
-            Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
-            None => channel.parse::<f64>().ok()? / 255.0,
-        };
-        if !value.is_finite() {
-            return None;
-        }
-        *slot = value.clamp(0.0, 1.0);
-    }
-    Some((rgb[0], rgb[1], rgb[2]))
 }
 
 /// Settings portal interface implementation.
@@ -337,13 +265,18 @@ impl SettingsInterface {
 
     /// Without a readable configuration the window-manager key is left unset,
     /// so the frontend falls back to the next Settings backend.
-    fn read_settings(
-        config: Option<&knave_config::Config>,
+    fn read_settings(config: Option<&Config>) -> HashMap<String, HashMap<String, OwnedValue>> {
+        Self::read_settings_at(config, data_home().as_deref())
+    }
+
+    fn read_settings_at(
+        config: Option<&Config>,
+        data_home: Option<&Path>,
     ) -> HashMap<String, HashMap<String, OwnedValue>> {
         let mut settings = HashMap::new();
         let overrides = Overrides::from_env();
         let appearance = match config {
-            Some(config) => Self::appearance_from_config(config, data_home().as_deref(), overrides),
+            Some(config) => Self::appearance_from_config(config, data_home, overrides),
             None => Self::unconfigured_appearance(overrides, std::env::var("GTK_THEME").ok()),
         };
         settings.insert(NS_APPEARANCE.to_string(), appearance);
@@ -472,7 +405,15 @@ impl SettingsInterface {
                 return Vec::new();
             }
         };
-        self.apply(Self::read_settings(Some(document.config())))
+        self.refresh_from_config(document.config(), data_home().as_deref())
+    }
+
+    fn refresh_from_config(
+        &mut self,
+        config: &Config,
+        data_home: Option<&Path>,
+    ) -> Vec<(String, String, OwnedValue)> {
+        self.apply(Self::read_settings_at(Some(config), data_home))
     }
 
     /// Cache fresh settings and return the values that changed.
@@ -629,6 +570,14 @@ mod tests {
         }
     }
 
+    fn rgb8(r: u8, g: u8, b: u8) -> Rgb {
+        (
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+        )
+    }
+
     #[test]
     fn color_scheme_follows_effective_knave_theme() {
         let cases = [("dark", 1), ("light", 2), ("system", 1)];
@@ -701,53 +650,64 @@ mod tests {
         );
         assert_eq!(u32_setting(&appearance, "color-scheme"), 2);
         assert_eq!(u32_setting(&appearance, "contrast"), 0);
-        assert_rgb_close(rgb(&appearance["accent-color"]), LIGHT_ACCENT);
+        assert_rgb_close(rgb(&appearance["accent-color"]), rgb8(0, 122, 156));
     }
 
     #[test]
-    fn accent_defaults_to_bundled_knave_accent_by_mode() {
+    fn accent_follows_effective_appearance_policy() {
         let data = tempfile::tempdir().unwrap();
-        let dark = config("[appearance.theme]\nmode = \"dark\"\n");
-        let light = config("[appearance.theme]\nmode = \"light\"\n");
-        let system = config("[appearance.theme]\nmode = \"system\"\n");
-        assert_rgb_close(
-            theme_accent(&dark.appearance, Some(data.path())),
-            DARK_ACCENT,
+        let cases = [
+            ("dark", "standard", "full-color", rgb8(96, 203, 237)),
+            ("dark", "standard", "monochrome", rgb8(224, 224, 224)),
+            ("dark", "high", "full-color", rgb8(143, 231, 255)),
+            ("dark", "high", "monochrome", rgb8(255, 255, 255)),
+            ("light", "standard", "full-color", rgb8(0, 122, 156)),
+            ("light", "standard", "monochrome", rgb8(44, 44, 44)),
+            ("light", "high", "full-color", rgb8(0, 81, 107)),
+            ("light", "high", "monochrome", rgb8(0, 0, 0)),
+        ];
+        for (mode, contrast, chroma, expected) in cases {
+            let config = config(&format!(
+                "[appearance.theme]\nmode = \"{mode}\"\ncontrast = \"{contrast}\"\nchroma = \"{chroma}\"\n"
+            ));
+            let appearance = SettingsInterface::appearance_from_config(
+                &config,
+                Some(data.path()),
+                Overrides::default(),
+            );
+            assert_rgb_close(rgb(&appearance["accent-color"]), expected);
+        }
+
+        let system = config(
+            "[appearance.theme]\nmode = \"system\"\ncontrast = \"high\"\nchroma = \"monochrome\"\n",
         );
-        assert_rgb_close(
-            theme_accent(&light.appearance, Some(data.path())),
-            LIGHT_ACCENT,
-        );
-        assert_rgb_close(theme_accent(&system.appearance, None), DARK_ACCENT);
-        assert_rgb_close(DARK_ACCENT, (96.0 / 255.0, 203.0 / 255.0, 237.0 / 255.0));
-        assert_rgb_close(LIGHT_ACCENT, (0.0, 122.0 / 255.0, 156.0 / 255.0));
+        let appearance =
+            SettingsInterface::appearance_from_config(&system, None, Overrides::default());
+        assert_eq!(u32_setting(&appearance, "color-scheme"), 1);
+        assert_rgb_close(rgb(&appearance["accent-color"]), rgb8(255, 255, 255));
     }
 
     #[test]
-    fn accent_reads_active_custom_theme_css() {
+    fn accent_resolves_custom_theme_css_aliases() {
         let data = tempfile::tempdir().unwrap();
         let theme = data.path().join("knave/themes/custom");
         std::fs::create_dir_all(&theme).unwrap();
         std::fs::write(
             theme.join("dark.css"),
-            ":root {\n  /* --accent: #ffffff; */\n  --accent: var(--primary);\n  --primary: #123456;\n}\n",
+            ":root {\n  /* --accent: #ffffff; */\n  --accent: var(--brand);\n  --brand: var(--seed);\n  --seed: #123456;\n}\n",
         )
         .unwrap();
-        std::fs::write(
-            theme.join("light.css"),
-            ":root { --accent: rgb(255, 0, 51); }",
-        )
-        .unwrap();
+        std::fs::write(theme.join("light.css"), ":root { --accent: white; }").unwrap();
 
         let dark = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\n");
         assert_rgb_close(
             theme_accent(&dark.appearance, Some(data.path())),
-            (18.0 / 255.0, 52.0 / 255.0, 86.0 / 255.0),
+            rgb8(0x12, 0x34, 0x56),
         );
         let light = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"light\"\n");
         assert_rgb_close(
             theme_accent(&light.appearance, Some(data.path())),
-            (1.0, 0.0, 51.0 / 255.0),
+            rgb8(255, 255, 255),
         );
         let paths = theme_watch_paths(&dark.appearance);
         assert!(
@@ -758,19 +718,84 @@ mod tests {
     }
 
     #[test]
+    fn accent_uses_knave_ui_css_cascade_rules() {
+        let data = tempfile::tempdir().unwrap();
+        let theme = data.path().join("knave/themes/custom");
+        std::fs::create_dir_all(&theme).unwrap();
+        let cfg = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\n");
+        let accent = |css: &str| {
+            std::fs::write(theme.join("dark.css"), css).unwrap();
+            theme_accent(&cfg.appearance, Some(data.path()))
+        };
+
+        assert_rgb_close(
+            accent(":root { --accent: var(--missing, #000000); }"),
+            rgb8(0, 0, 0),
+        );
+        assert_rgb_close(
+            accent(":root { --accent: #111111; }\n:root { --accent: #222222; }"),
+            rgb8(0x22, 0x22, 0x22),
+        );
+        assert_rgb_close(
+            accent(":root { --accent-hover: #ffffff; --accent: #000; }"),
+            rgb8(0, 0, 0),
+        );
+        // The bundled --accent references --primary, so overriding --primary works.
+        assert_rgb_close(
+            accent(":root { --primary: #abcdef; }"),
+            rgb8(0xab, 0xcd, 0xef),
+        );
+    }
+
+    #[test]
+    fn accessibility_policy_overrides_custom_css_tokens() {
+        let data = tempfile::tempdir().unwrap();
+        let theme = data.path().join("knave/themes/custom");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(
+            theme.join("dark.css"),
+            ":root { --accent: #123456; --primary: #123456; }",
+        )
+        .unwrap();
+
+        let cases = [
+            ("standard", "full-color", rgb8(0x12, 0x34, 0x56)),
+            ("standard", "monochrome", rgb8(224, 224, 224)),
+            ("high", "full-color", rgb8(143, 231, 255)),
+            ("high", "monochrome", rgb8(255, 255, 255)),
+        ];
+        for (contrast, chroma, expected) in cases {
+            let config = config(&format!(
+                "[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\ncontrast = \"{contrast}\"\nchroma = \"{chroma}\"\n"
+            ));
+            assert_rgb_close(
+                theme_accent(&config.appearance, Some(data.path())),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn accent_falls_back_when_theme_css_is_missing_unresolvable_or_invalid() {
         let data = tempfile::tempdir().unwrap();
         let theme = data.path().join("knave/themes/custom");
         std::fs::create_dir_all(&theme).unwrap();
         let dark = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\n");
+        let dark_mono = config(
+            "[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\nchroma = \"monochrome\"\n",
+        );
         let light = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"light\"\n");
 
-        // Missing CSS for the active mode.
+        // Missing CSS for the active mode uses the bundled profile accent.
         assert_rgb_close(
             theme_accent(&light.appearance, Some(data.path())),
-            LIGHT_ACCENT,
+            rgb8(0, 122, 156),
         );
-        // A declaration that does not resolve to a color.
+        assert_rgb_close(
+            theme_accent(&dark_mono.appearance, Some(data.path())),
+            rgb8(224, 224, 224),
+        );
+        // An unresolved reference fails Knave UI stylesheet validation.
         std::fs::write(
             theme.join("dark.css"),
             ":root { --accent: var(--missing); }",
@@ -778,13 +803,29 @@ mod tests {
         .unwrap();
         assert_rgb_close(
             theme_accent(&dark.appearance, Some(data.path())),
-            DARK_ACCENT,
+            rgb8(96, 203, 237),
+        );
+        assert_rgb_close(
+            theme_accent(&dark_mono.appearance, Some(data.path())),
+            rgb8(224, 224, 224),
+        );
+        // A valid custom property that is not a color.
+        std::fs::write(theme.join("dark.css"), ":root { --accent: not-a-color; }").unwrap();
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            rgb8(96, 203, 237),
+        );
+        // Malformed stylesheet syntax.
+        std::fs::write(theme.join("dark.css"), ":root { --accent: #123456 ").unwrap();
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            rgb8(96, 203, 237),
         );
         // Invalid UTF-8.
         std::fs::write(theme.join("dark.css"), [0xff, 0xfe]).unwrap();
         assert_rgb_close(
             theme_accent(&dark.appearance, Some(data.path())),
-            DARK_ACCENT,
+            rgb8(96, 203, 237),
         );
         // Oversized CSS.
         let mut large = String::from(":root { --accent: #ff0000; }");
@@ -792,7 +833,14 @@ mod tests {
         std::fs::write(theme.join("dark.css"), large).unwrap();
         assert_rgb_close(
             theme_accent(&dark.appearance, Some(data.path())),
-            DARK_ACCENT,
+            rgb8(96, 203, 237),
+        );
+        // Unreadable CSS (directory at the expected file path).
+        std::fs::remove_file(theme.join("dark.css")).unwrap();
+        std::fs::create_dir(theme.join("dark.css")).unwrap();
+        assert_rgb_close(
+            theme_accent(&dark.appearance, Some(data.path())),
+            rgb8(96, 203, 237),
         );
     }
 
@@ -809,35 +857,6 @@ mod tests {
         );
         assert_eq!(theme_css_path(data, "../outside", Theme::Dark), None);
         assert_eq!(theme_css_path(data, "", Theme::Dark), None);
-    }
-
-    #[test]
-    fn css_accent_parses_supported_declarations() {
-        let close = |css: &str, expected: Rgb| assert_rgb_close(css_accent(css).unwrap(), expected);
-        close(":root { --accent: #fff; }", (1.0, 1.0, 1.0));
-        close(":root { --accent: #00ff0080; }", (0.0, 1.0, 0.0));
-        close(":root { --primary: #0000FF; }", (0.0, 0.0, 1.0));
-        close(
-            ":root { --accent: rgba(0 51 255 / 50%) !important; }",
-            (0.0, 0.2, 1.0),
-        );
-        close(":root { --accent: rgb(100%, 0%, 0%); }", (1.0, 0.0, 0.0));
-        close(
-            ":root { --accent: var(--missing, #000000); }",
-            (0.0, 0.0, 0.0),
-        );
-        close(
-            ":root { --accent: #111111; }\n:root { --accent: #222222; }",
-            (34.0 / 255.0, 34.0 / 255.0, 34.0 / 255.0),
-        );
-        // --accent-hover and similar names must not be mistaken for --accent.
-        close(
-            ":root { --accent-hover: #ffffff; --accent: #000; }",
-            (0.0, 0.0, 0.0),
-        );
-        assert_eq!(css_accent(":root { --accent: red; }"), None);
-        assert_eq!(css_accent(":root { --accent: #12345; }"), None);
-        assert_eq!(css_accent(""), None);
     }
 
     #[test]
@@ -995,6 +1014,50 @@ mod tests {
         let changes = iface.apply(layout(knave_config::GTK_BUTTON_LAYOUT_NONE));
         let value: String = changes[0].2.clone().try_into().unwrap();
         assert_eq!(value, knave_config::GTK_BUTTON_LAYOUT_NONE);
+    }
+
+    #[test]
+    fn refresh_reloads_theme_css_and_reports_changed_settings() {
+        let data = tempfile::tempdir().unwrap();
+        let theme = data.path().join("knave/themes/custom");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("dark.css"), ":root { --accent: #112233; }").unwrap();
+
+        let dark = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"dark\"\n");
+        let mut iface = SettingsInterface {
+            settings: SettingsInterface::read_settings_at(Some(&dark), Some(data.path())),
+        };
+        assert_eq!(iface.refresh_from_config(&dark, Some(data.path())).len(), 0);
+
+        std::fs::write(
+            theme.join("dark.css"),
+            ":root { --accent: var(--brand); --brand: #445566; }",
+        )
+        .unwrap();
+        let changes = iface.refresh_from_config(&dark, Some(data.path()));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, NS_APPEARANCE);
+        assert_eq!(changes[0].1, "accent-color");
+        assert_rgb_close(rgb(&changes[0].2), rgb8(0x44, 0x55, 0x66));
+
+        // Switching mode picks the light CSS and reports both changed settings.
+        std::fs::write(
+            theme.join("light.css"),
+            ":root { --accent: var(--brand); --brand: #778899; }",
+        )
+        .unwrap();
+        let light = config("[appearance.theme]\ntheme = \"custom\"\nmode = \"light\"\n");
+        let mut changes = iface.refresh_from_config(&light, Some(data.path()));
+        changes.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].1, "accent-color");
+        assert_rgb_close(rgb(&changes[0].2), rgb8(0x77, 0x88, 0x99));
+        assert_eq!(changes[1].1, "color-scheme");
+        assert_eq!(u32::try_from(changes[1].2.clone()).unwrap(), 2);
+        assert_eq!(
+            iface.refresh_from_config(&light, Some(data.path())).len(),
+            0
+        );
     }
 
     #[test]

@@ -6,7 +6,8 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 deps = tomllib.loads((root / "Cargo.toml").read_text())["dependencies"]
 packages = tomllib.loads((root / "Cargo.lock").read_text())["package"]
-names = {name for name in deps if name.startswith("knave-")}
+# The palette library is published on crates.io and has its own release cycle.
+names = {name for name in deps if name.startswith("knave-") and name != "knave-ui"}
 tag = deps["knave-desktop-api"].get("tag", "")
 if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
     raise SystemExit("Knave dependencies require an immutable vX.Y.Z Git tag")
