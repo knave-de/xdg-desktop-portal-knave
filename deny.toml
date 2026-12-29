@@ -36,6 +36,8 @@ allow = [
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
 
+exceptions = [{ allow = ["OFL-1.1"], name = "knave-ui" }]
+
 [bans]
 multiple-versions = "warn"
 
