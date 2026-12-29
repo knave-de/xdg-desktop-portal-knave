@@ -79,6 +79,7 @@ knave-capture-protocol = { git = "https://github.com/knave-de/knave.git", rev = 
 knave-config = { git = "https://github.com/knave-de/knave.git", rev = "ace7d1a6be02f5c0c1d74c21267ed756e98be395" }
 knave-portal-api = { git = "https://github.com/knave-de/knave.git", rev = "ace7d1a6be02f5c0c1d74c21267ed756e98be395" }
 knave-desktop-api = { git = "https://github.com/knave-de/knave.git", rev = "ace7d1a6be02f5c0c1d74c21267ed756e98be395" }
+knave-ui = "0.0.7"
 serde_json = "1"
 tempfile = "3.8"
 base64 = "0.22"

@@ -12,6 +12,9 @@ record the inherited upstream project's release history.
 
 ### Changed
 
+- Resolve the Settings portal `accent-color` through `knave-ui` using the
+  effective appearance policy (`mode`, `contrast`, `chroma`) and theme CSS
+  aliases, falling back to the bundled profile accent.
 - Consume the Knave workspace crates from the immutable `v0.0.1` Git tag
   instead of a pinned commit; `scripts/check-knave-pins.py` now enforces one
   release tag.
